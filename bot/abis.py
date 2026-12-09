@@ -12,6 +12,9 @@ TOPIC_MINT_V2 = "0x4c209b5fc8ad50758f13e2e1088ba56a560dff690a1c6fef26394f4c03821
 # Sync(uint112 reserve0, uint112 reserve1)
 TOPIC_SYNC_V2 = "0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e06c903a9fb92b0"
 
+# ERC-20 Transfer(address indexed from, address indexed to, uint256 value)
+TOPIC_TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
 # Function selectors (4-byte Keccak hashes) for zero-overhead eth_call fallback / encoding

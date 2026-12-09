@@ -54,12 +54,20 @@ CREATE INDEX IF NOT EXISTS idx_processed_events_token
 
 -- 3. Bot Configuration Singleton Table
 CREATE TABLE IF NOT EXISTS public.bot_config (
-    id                  INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    admin_id            BIGINT NOT NULL,
-    alert_chat_id       BIGINT NOT NULL,
-    default_min_usd     DOUBLE PRECISION NOT NULL DEFAULT 1000.0,
-    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id                          INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    admin_id                    BIGINT NOT NULL,
+    alert_chat_id               BIGINT NOT NULL,
+    default_min_usd             DOUBLE PRECISION NOT NULL DEFAULT 1000.0,
+    priority_outgoing_enabled   BOOLEAN NOT NULL DEFAULT TRUE,
+    priority_outgoing_min_usd   DOUBLE PRECISION NOT NULL DEFAULT 500.0,
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Safe idempotent migration for existing deployments
+ALTER TABLE public.bot_config
+    ADD COLUMN IF NOT EXISTS priority_outgoing_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE public.bot_config
+    ADD COLUMN IF NOT EXISTS priority_outgoing_min_usd DOUBLE PRECISION NOT NULL DEFAULT 500.0;
 
 
 -- 4. Worker Heartbeats & Self-Healing Telemetry Table
@@ -72,7 +80,80 @@ CREATE TABLE IF NOT EXISTS public.worker_heartbeats (
 );
 
 
--- 5. Automatic updated_at Trigger Function
+-- 5. Delegated Bot Admins Table (Managed Exclusively by Owner = ADMIN_ID)
+CREATE TABLE IF NOT EXISTS public.bot_admins (
+    user_id             BIGINT PRIMARY KEY,
+    label               TEXT,
+    added_by            BIGINT NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+
+-- 6. Public Opt-In Users Table (DM Inbox Liquidity Notifications)
+CREATE TABLE IF NOT EXISTS public.bot_users (
+    chat_id             BIGINT PRIMARY KEY,
+    username            TEXT,
+    first_name          TEXT,
+    is_active           BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_bot_users_active
+    ON public.bot_users (is_active)
+    WHERE is_active = TRUE;
+
+
+-- 7. Watched Target Wallets / Contracts Table
+CREATE TABLE IF NOT EXISTS public.watched_wallets (
+    id                          BIGSERIAL PRIMARY KEY,
+    chain                       TEXT NOT NULL,
+    wallet_address              TEXT NOT NULL,
+    label                       TEXT,
+    target_tokens               JSONB NOT NULL DEFAULT '["ALL"]'::jsonb,
+    min_usd_threshold           DOUBLE PRECISION NOT NULL DEFAULT 500.0,
+    priority_outgoing_enabled   BOOLEAN NOT NULL DEFAULT TRUE,
+    priority_outgoing_threshold DOUBLE PRECISION,
+    is_active                   BOOLEAN NOT NULL DEFAULT TRUE,
+    last_checked_block          BIGINT NOT NULL DEFAULT 0,
+    created_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_watched_wallets_chain_addr UNIQUE (chain, wallet_address)
+);
+
+CREATE INDEX IF NOT EXISTS idx_watched_wallets_active_chain
+    ON public.watched_wallets (chain, is_active);
+
+
+-- 8. Deduplicated Wallet Inflow / Outflow Events Table (Alerts + 24h/48h/72h History)
+CREATE TABLE IF NOT EXISTS public.wallet_events (
+    id                      BIGSERIAL PRIMARY KEY,
+    event_key               TEXT NOT NULL UNIQUE,
+    tx_hash                 TEXT NOT NULL,
+    log_index               INTEGER NOT NULL DEFAULT 0,
+    chain                   TEXT NOT NULL,
+    wallet_address          TEXT NOT NULL,
+    direction               TEXT NOT NULL,
+    counterparty            TEXT,
+    token_symbol            TEXT NOT NULL,
+    token_address           TEXT,
+    amount                  DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    amount_usd              DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    block_number            BIGINT NOT NULL DEFAULT 0,
+    block_timestamp         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    alert_sent              BOOLEAN NOT NULL DEFAULT FALSE,
+    is_priority_outgoing    BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_wallet_events_wallet_ts
+    ON public.wallet_events (chain, wallet_address, block_timestamp DESC);
+
+CREATE INDEX IF NOT EXISTS idx_wallet_events_tx_log
+    ON public.wallet_events (tx_hash, log_index);
+
+
+-- 9. Automatic updated_at Trigger Function
 CREATE OR REPLACE FUNCTION public.set_updated_at()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -93,12 +174,28 @@ CREATE TRIGGER trg_bot_config_updated_at
     FOR EACH ROW
     EXECUTE FUNCTION public.set_updated_at();
 
+DROP TRIGGER IF EXISTS trg_bot_users_updated_at ON public.bot_users;
+CREATE TRIGGER trg_bot_users_updated_at
+    BEFORE UPDATE ON public.bot_users
+    FOR EACH ROW
+    EXECUTE FUNCTION public.set_updated_at();
 
--- 6. Row Level Security (Direct `postgres` user & Supabase `service_role` bypass RLS automatically)
+DROP TRIGGER IF EXISTS trg_watched_wallets_updated_at ON public.watched_wallets;
+CREATE TRIGGER trg_watched_wallets_updated_at
+    BEFORE UPDATE ON public.watched_wallets
+    FOR EACH ROW
+    EXECUTE FUNCTION public.set_updated_at();
+
+
+-- 10. Row Level Security (Direct `postgres` user & Supabase `service_role` bypass RLS automatically)
 ALTER TABLE public.watched_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.processed_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bot_config ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.worker_heartbeats ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bot_admins ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bot_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.watched_wallets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.wallet_events ENABLE ROW LEVEL SECURITY;
 
 -- Add service_role policies when running on Supabase (no-op on standard PostgreSQL)
 DO $$
@@ -126,6 +223,30 @@ BEGIN
             SELECT 1 FROM pg_policies WHERE tablename = 'worker_heartbeats' AND policyname = 'service_role_all_worker_heartbeats'
         ) THEN
             CREATE POLICY service_role_all_worker_heartbeats ON public.worker_heartbeats
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'bot_admins' AND policyname = 'service_role_all_bot_admins'
+        ) THEN
+            CREATE POLICY service_role_all_bot_admins ON public.bot_admins
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'bot_users' AND policyname = 'service_role_all_bot_users'
+        ) THEN
+            CREATE POLICY service_role_all_bot_users ON public.bot_users
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'watched_wallets' AND policyname = 'service_role_all_watched_wallets'
+        ) THEN
+            CREATE POLICY service_role_all_watched_wallets ON public.watched_wallets
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'wallet_events' AND policyname = 'service_role_all_wallet_events'
+        ) THEN
+            CREATE POLICY service_role_all_wallet_events ON public.wallet_events
                 FOR ALL TO service_role USING (true) WITH CHECK (true);
         END IF;
     END IF;

@@ -13,7 +13,8 @@ from typing import Any
 from unittest.mock import patch
 
 import bot.database as database_module
-from bot.abis import TOPIC_MINT_V2, TOPIC_PAIR_CREATED
+from bot.abis import TOPIC_MINT_V2, TOPIC_PAIR_CREATED, TOPIC_TRANSFER
+from bot.cache import TTLCache
 from bot.config import Settings, build_default_chains
 from bot.database import (
     InMemoryDatabase,
@@ -23,17 +24,31 @@ from bot.database import (
     prepare_asyncpg_connection_params,
 )
 from bot.health_server import HealthServer
-from bot.models import LiquidityAlert, LiquiditySnapshot, ProcessedEvent, WatchedToken, WorkerHeartbeat
+from bot.models import (
+    LiquidityAlert,
+    LiquiditySnapshot,
+    ProcessedEvent,
+    WalletAlert,
+    WalletEvent,
+    WatchedToken,
+    WatchedWallet,
+    WorkerHeartbeat,
+)
 from bot.price_engine import (
     PriceEngine,
     calculate_added_liquidity_usd,
     calculate_pool_liquidity_usd,
+    meets_usd_threshold,
     raw_to_human,
+    to_decimal,
 )
 from bot.telegram_admin import (
     TelegramAdminBot,
     format_liquidity_alert_html,
     format_live_liquidity_summary_html,
+    format_priority_outgoing_alert_html,
+    format_wallet_inflow_alert_html,
+    format_wallet_window_report_html,
 )
 from bot.watchdog import WatchdogSupervisor
 from bot.web3_monitor import (
@@ -44,8 +59,10 @@ from bot.web3_monitor import (
     decode_latest_round_data,
     decode_mint_log,
     decode_pair_created_log,
+    decode_transfer_log,
     encode_address_word,
     encode_get_pair_calldata,
+    encode_topic_address,
     is_valid_evm_address,
 )
 
@@ -395,15 +412,15 @@ class TestWatchdogAndHealthServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(stored_hbs), 2)
 
 
-class TestAdminGatingAndFormatting(unittest.TestCase):
-    def test_strict_admin_gating(self) -> None:
+class TestAdminGatingAndFormatting(unittest.IsolatedAsyncioTestCase):
+    def _make_bot(self, owner_id: int = 12345678, alert_chat_id: int = -100999) -> tuple[TelegramAdminBot, InMemoryDatabase]:
         settings = Settings(
             telegram_bot_token="dummy",
-            admin_id=12345678,
-            alert_chat_id=12345678,
+            admin_id=owner_id,
+            alert_chat_id=alert_chat_id,
             database_url="postgresql://postgres:pass@localhost:5432/postgres",
         )
-        db = InMemoryDatabase(admin_id=12345678)
+        db = InMemoryDatabase(admin_id=owner_id, alert_chat_id=alert_chat_id)
         price_engine = PriceEngine(chains=settings.chains)
         watchdog = WatchdogSupervisor(db=db)
 
@@ -419,9 +436,123 @@ class TestAdminGatingAndFormatting(unittest.TestCase):
         bot = TelegramAdminBot(
             settings=settings, db=db, monitor=monitor, watchdog=watchdog
         )
-        self.assertTrue(bot.is_admin(12345678))
-        self.assertFalse(bot.is_admin(99999999))
-        self.assertFalse(bot.is_admin(None))
+        return bot, db
+
+    async def test_role_hierarchy_owner_admin_and_regular_user(self) -> None:
+        owner_id = 1001
+        delegated_id = 2002
+        regular_id = 3003
+        bot, db = self._make_bot(owner_id=owner_id, alert_chat_id=owner_id)
+
+        # Initial roles: only Owner has admin & owner access
+        self.assertTrue(bot.is_owner(owner_id))
+        self.assertFalse(bot.is_owner(delegated_id))
+        self.assertFalse(bot.is_owner(regular_id))
+        self.assertTrue(await bot.is_admin(owner_id))
+        self.assertFalse(await bot.is_admin(delegated_id))
+        self.assertFalse(await bot.is_admin(regular_id))
+        self.assertFalse(await bot.is_admin(None))
+        self.assertEqual(await bot.get_user_role(owner_id), "owner")
+        self.assertEqual(await bot.get_user_role(regular_id), "user")
+
+        # Owner adds delegated Admin
+        await db.add_bot_admin(user_id=delegated_id, added_by=owner_id, label="Alice")
+        self.assertTrue(await bot.is_admin(delegated_id))
+        self.assertFalse(bot.is_owner(delegated_id))
+        self.assertEqual(await bot.get_user_role(delegated_id), "admin")
+
+        # Verify Owner-only gate rejects delegated Admin, while Admin gate accepts delegated Admin
+        class _DummyUser:
+            def __init__(self, uid: int) -> None:
+                self.id = uid
+
+        class _DummyQuery:
+            def __init__(self) -> None:
+                self.answers: list[tuple[str, bool]] = []
+
+            async def answer(self, text: str = "", show_alert: bool = False) -> None:
+                self.answers.append((text, show_alert))
+
+        class _DummyUpdate:
+            def __init__(self, uid: int) -> None:
+                self.effective_user = _DummyUser(uid)
+                self.callback_query = _DummyQuery()
+                self.effective_message = None
+
+        delegated_update = _DummyUpdate(delegated_id)
+        self.assertFalse(await bot._deny_if_not_admin(delegated_update))
+        self.assertTrue(await bot._deny_if_not_owner(delegated_update))
+        self.assertTrue(delegated_update.callback_query.answers)
+
+        regular_update = _DummyUpdate(regular_id)
+        self.assertTrue(await bot._deny_if_not_admin(regular_update))
+
+        owner_update = _DummyUpdate(owner_id)
+        self.assertFalse(await bot._deny_if_not_owner(owner_update))
+
+        # Revoking delegated Admin immediately removes admin privileges
+        self.assertTrue(await db.remove_bot_admin(delegated_id))
+        self.assertFalse(await bot.is_admin(delegated_id))
+        self.assertEqual(await bot.get_user_role(delegated_id), "user")
+
+    async def test_public_user_opt_in_and_broadcast_dedup_and_forbidden_handling(self) -> None:
+        owner_id = 1001
+        bot, db = self._make_bot(owner_id=owner_id, alert_chat_id=owner_id)
+
+        # Register 3 users: Owner DM (duplicates alert_chat_id), active user, and a user who blocks bot
+        await db.upsert_bot_user(chat_id=owner_id, username="owner", first_name="Owner", is_active=True)
+        await db.upsert_bot_user(chat_id=5001, username="alice", first_name="Alice", is_active=True)
+        await db.upsert_bot_user(chat_id=5002, username="blocked_bob", first_name="Bob", is_active=True)
+        await db.upsert_bot_user(chat_id=5003, username="paused_carol", first_name="Carol", is_active=False)
+
+        active_count, total_count = await db.count_bot_users()
+        self.assertEqual(active_count, 3)
+        self.assertEqual(total_count, 4)
+
+        sent_chats: list[int] = []
+
+        class _FakeTelegramBot:
+            async def send_message(self, *, chat_id: int, text: str, **_kwargs: Any) -> None:
+                if chat_id == 5002:
+                    raise Exception("Forbidden: bot was blocked by the user")
+                sent_chats.append(chat_id)
+
+        class _FakeApp:
+            bot = _FakeTelegramBot()
+
+        bot._app = _FakeApp()
+
+        alert = LiquidityAlert(
+            event_type="LIQUIDITY_ADDED",
+            chain="bsc",
+            chain_name="BNB Smart Chain",
+            token_address="0x1111111111111111111111111111111111111111",
+            token_symbol="RADAR",
+            token_name="Radar Token",
+            dex_name="PancakeSwap V2",
+            pair_address="0x2222222222222222222222222222222222222222",
+            quote_symbol="WBNB",
+            added_quote_amount=Decimal("5.5"),
+            added_token_amount=Decimal("100000"),
+            added_usd=Decimal("6600.00"),
+            total_pool_usd=Decimal("125000.00"),
+            tx_hash="0x" + "f" * 64,
+            log_index=3,
+            block_number=42000000,
+            explorer_url="https://bscscan.com",
+            dexscreener_chain="bsc",
+            min_usd_threshold=1000.0,
+        )
+
+        ok = await bot.send_liquidity_alert(alert)
+        self.assertTrue(ok)
+        # Owner DM sent only ONCE (deduplicated against alert_chat_id), 5001 delivered, 5003 skipped
+        self.assertEqual(sorted(sent_chats), [owner_id, 5001])
+
+        # Blocked user 5002 was automatically deactivated in bot_users
+        bob = await db.get_bot_user(5002)
+        assert bob is not None
+        self.assertFalse(bob.is_active)
 
     def test_html_alert_and_summary_escaping(self) -> None:
         alert = LiquidityAlert(
@@ -446,10 +577,16 @@ class TestAdminGatingAndFormatting(unittest.TestCase):
             min_usd_threshold=1000.0,
         )
         rendered = format_liquidity_alert_html(alert)
-        self.assertIn("&lt;RADAR&amp;1&gt;", rendered)
+        self.assertIn("NEW LIQUIDITY ADDED", rendered)
+        self.assertIn("BNB Smart Chain", rendered)
+        self.assertIn("Test &lt;Token&gt;", rendered)
+        self.assertIn("$&lt;RADAR&amp;1&gt;", rendered)
         self.assertIn("$6,600.00", rendered)
+        self.assertIn("5.5000 WBNB", rendered)
         self.assertIn("$125,000.00", rendered)
+        self.assertIn("PancakeSwap V2", rendered)
         self.assertIn("https://bscscan.com/tx/", rendered)
+        self.assertIn("https://dexscreener.com/bsc/", rendered)
 
         snap = LiquiditySnapshot(
             chain="bsc",
@@ -686,6 +823,503 @@ class TestPostgresConfigAndDatabase(unittest.IsolatedAsyncioTestCase):
 
             await db.close()
             self.assertTrue(fake_pool.closed_called)
+
+
+class TestWalletMonitoringPriorityAndHistory(unittest.IsolatedAsyncioTestCase):
+    def test_builtin_chain_tokens_and_env_overrides(self) -> None:
+        cake = "0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82"
+        link = "0x514910771AF9Ca656af840dff83E8264EcF986CA"
+        env = {
+            "BSC_EXTRA_TOKENS": f"CAKE:{cake}:18",
+            "EXTRA_TOKENS_JSON": (
+                f'[{{"chain":"ethereum","address":"{link}","symbol":"LINK","name":"Chainlink","decimals":18}}]'
+            ),
+        }
+        with patch.dict(os.environ, env, clear=False):
+            chains = build_default_chains()
+
+        # BSC built-in Native + Stablecoins + BSC_EXTRA_TOKENS
+        bsc_assets = chains["bsc"].builtin_tokens
+        self.assertIn("NATIVE", bsc_assets)
+        self.assertEqual(bsc_assets["NATIVE"].symbol, "BNB")
+        self.assertIn("0x55d398326f99059ff775485246999027b3197955", bsc_assets)  # USDT
+        self.assertIn("0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", bsc_assets)  # USDC
+        self.assertIn(cake.lower(), bsc_assets)
+        self.assertEqual(bsc_assets[cake.lower()].symbol, "CAKE")
+
+        # Ethereum EXTRA_TOKENS_JSON
+        eth_assets = chains["ethereum"].builtin_tokens
+        self.assertIn("NATIVE", eth_assets)
+        self.assertIn(link.lower(), eth_assets)
+        self.assertEqual(eth_assets[link.lower()].symbol, "LINK")
+
+    async def test_wallet_inflow_priority_outgoing_dedup_and_native_deltas(self) -> None:
+        chains = build_default_chains()
+        db = InMemoryDatabase(admin_id=100, alert_chat_id=100)
+        await db.update_bot_config(priority_outgoing_enabled=True, priority_outgoing_min_usd=500.0)
+
+        wallet_alerts: list[WalletAlert] = []
+
+        async def _capture_wallet_alert(a: WalletAlert) -> bool:
+            wallet_alerts.append(a)
+            return True
+
+        async def _noop_liq(_a: LiquidityAlert) -> bool:
+            return True
+
+        async def _mock_chainlink(_c: str, _f: str) -> Decimal:
+            return Decimal("600")
+
+        price_engine = PriceEngine(chains=chains, onchain_oracle_fn=_mock_chainlink)
+
+        async def _none(*_a: Any, **_k: Any) -> None:
+            return None
+
+        price_engine._fetch_defillama_price = _none  # type: ignore[method-assign]
+        price_engine._fetch_coingecko_price = _none  # type: ignore[method-assign]
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains,
+            db=db,
+            price_engine=price_engine,
+            alert_callback=_noop_liq,
+            wallet_alert_callback=_capture_wallet_alert,
+        )
+
+        # Mock Chainlink eth_call for BNB=$600
+        async def _mock_eth_call(_c: str, _to: str, calldata: str) -> str:
+            if calldata == "0x313ce567":
+                return "0x" + _encode_uint256(8)
+            if calldata == "0xfeaf968c":
+                return (
+                    "0x"
+                    + _encode_uint256(1)
+                    + _encode_uint256(600 * 10**8)
+                    + _encode_uint256(1)
+                    + _encode_uint256(2)
+                    + _encode_uint256(1)
+                )
+            return "0x"
+
+        monitor._eth_call = _mock_eth_call  # type: ignore[method-assign]
+
+        target_wallet = "0x3333333333333333333333333333333333333333"
+        counterparty = "0x4444444444444444444444444444444444444444"
+        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
+
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                chain="bsc",
+                wallet_address=target_wallet,
+                label="Treasury",
+                target_tokens=["ALL"],
+                min_usd_threshold=1000.0,
+                priority_outgoing_enabled=True,
+                is_active=True,
+                last_checked_block=500,
+            )
+        )
+        wallets = await db.list_watched_wallets(chain="bsc", active_only=True)
+
+        # 1. Incoming USDT below $1,000 threshold ($200) -> stored in history, no alert
+        small_in = {
+            "address": usdt_bsc,
+            "topics": [
+                TOPIC_TRANSFER,
+                encode_topic_address(counterparty),
+                encode_topic_address(target_wallet),
+            ],
+            "data": "0x" + _encode_uint256(200 * 10**18),
+            "transactionHash": "0x" + "1" * 64,
+            "logIndex": "0x0",
+            "blockNumber": "0x200",
+        }
+        await monitor._handle_wallet_transfer_log(chains["bsc"], small_in, wallets)
+        self.assertEqual(len(wallet_alerts), 0)
+
+        # 2. Incoming USDT >= $1,000 threshold ($1,500) -> triggers IN alert
+        big_in = {
+            "address": usdt_bsc,
+            "topics": [
+                TOPIC_TRANSFER,
+                encode_topic_address(counterparty),
+                encode_topic_address(target_wallet),
+            ],
+            "data": "0x" + _encode_uint256(1500 * 10**18),
+            "transactionHash": "0x" + "2" * 64,
+            "logIndex": "0x1",
+            "blockNumber": "0x201",
+        }
+        await monitor._handle_wallet_transfer_log(chains["bsc"], big_in, wallets)
+        self.assertEqual(len(wallet_alerts), 1)
+        self.assertEqual(wallet_alerts[0].direction, "IN")
+        self.assertFalse(wallet_alerts[0].is_priority_outgoing)
+        self.assertEqual(wallet_alerts[0].amount_usd, Decimal("1500.0"))
+
+        # Replay duplicate -> deduplicated!
+        await monitor._handle_wallet_transfer_log(chains["bsc"], big_in, wallets)
+        self.assertEqual(len(wallet_alerts), 1)
+
+        # 3. Outgoing USDT >= $500 priority threshold ($800) -> triggers PRIORITY OUTGOING alert
+        prio_out = {
+            "address": usdt_bsc,
+            "topics": [
+                TOPIC_TRANSFER,
+                encode_topic_address(target_wallet),
+                encode_topic_address(counterparty),
+            ],
+            "data": "0x" + _encode_uint256(800 * 10**18),
+            "transactionHash": "0x" + "3" * 64,
+            "logIndex": "0x2",
+            "blockNumber": "0x202",
+        }
+        await monitor._handle_wallet_transfer_log(chains["bsc"], prio_out, wallets)
+        self.assertEqual(len(wallet_alerts), 2)
+        self.assertEqual(wallet_alerts[1].direction, "OUT")
+        self.assertTrue(wallet_alerts[1].is_priority_outgoing)
+        self.assertEqual(wallet_alerts[1].amount_usd, Decimal("800.0"))
+
+        # 4. Native BNB balance delta: baseline 10 BNB -> 12 BNB (+2 BNB = $1,200 IN) -> 10.5 BNB (-1.5 BNB = $900 PRIORITY OUT)
+        balances = [10 * 10**18, 12 * 10**18, 105 * 10**17]
+
+        async def _mock_balance(_c: str, _addr: str) -> int:
+            return balances.pop(0)
+
+        monitor.get_native_balance = _mock_balance  # type: ignore[method-assign]
+        await monitor._check_wallet_native_balances(chains["bsc"], wallets, 520)  # baseline
+        await monitor._check_wallet_native_balances(chains["bsc"], wallets, 521)  # +2 BNB ($1,200)
+        await monitor._check_wallet_native_balances(chains["bsc"], wallets, 522)  # -1.5 BNB ($900)
+        self.assertEqual(len(wallet_alerts), 4)
+        self.assertEqual(wallet_alerts[2].direction, "IN")
+        self.assertEqual(wallet_alerts[2].token_symbol, "BNB")
+        self.assertEqual(wallet_alerts[3].direction, "OUT")
+        self.assertTrue(wallet_alerts[3].is_priority_outgoing)
+
+    async def test_priority_outgoing_broadcasts_to_owner_subadmins_and_users(self) -> None:
+        owner_id = 1001
+        sub_admin_id = 2002
+        user_a = 3001
+        blocked_user = 3002
+
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=owner_id,
+            alert_chat_id=-100777,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        db = InMemoryDatabase(admin_id=owner_id, alert_chat_id=-100777)
+        await db.add_bot_admin(user_id=sub_admin_id, added_by=owner_id, label="SubAdmin")
+        await db.upsert_bot_user(chat_id=user_a, username="user_a", first_name="A", is_active=True)
+        await db.upsert_bot_user(
+            chat_id=blocked_user, username="blocked", first_name="B", is_active=True
+        )
+        await db.upsert_bot_user(
+            chat_id=sub_admin_id, username="subadmin", first_name="S", is_active=True
+        )  # overlap to verify deduplication
+
+        price_engine = PriceEngine(chains=settings.chains)
+        watchdog = WatchdogSupervisor(db=db)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=settings.chains, db=db, price_engine=price_engine, alert_callback=_noop
+        )
+        bot = TelegramAdminBot(settings=settings, db=db, monitor=monitor, watchdog=watchdog)
+
+        delivered_chats: list[int] = []
+
+        class _FakeBot:
+            async def send_message(self, *, chat_id: int, text: str, **_kw: Any) -> None:
+                if chat_id == blocked_user:
+                    raise Exception("Forbidden: bot was blocked by the user")
+                delivered_chats.append(chat_id)
+
+        class _FakeApp:
+            bot = _FakeBot()
+
+        bot._app = _FakeApp()
+
+        prio_alert = WalletAlert(
+            direction="OUT",
+            is_priority_outgoing=True,
+            chain="bsc",
+            chain_name="BNB Smart Chain",
+            wallet_address="0x3333333333333333333333333333333333333333",
+            wallet_label="Treasury <Main>",
+            counterparty="0x4444444444444444444444444444444444444444",
+            token_symbol="USDT",
+            token_name="USDT Stablecoin",
+            token_address="0x55d398326f99059fF775485246999027B3197955",
+            amount=Decimal("2500"),
+            amount_usd=Decimal("2500"),
+            threshold_usd=500.0,
+            tx_hash="0x" + "e" * 64,
+            log_index=0,
+            block_number=42000100,
+            block_timestamp="2026-12-09T12:00:00+00:00",
+            explorer_url="https://bscscan.com",
+        )
+        ok = await bot.send_wallet_alert(prio_alert)
+        self.assertTrue(ok)
+        # Delivered once each to alert_chat_id (-100777), Owner (1001), Sub-Admin (2002), and User A (3001)
+        self.assertEqual(sorted(delivered_chats), [-100777, owner_id, sub_admin_id, user_a])
+
+        # Blocked user auto-deactivated
+        b_user = await db.get_bot_user(blocked_user)
+        assert b_user is not None
+        self.assertFalse(b_user.is_active)
+
+        # Verify Priority Outgoing & Inflow HTML templates escape properly
+        prio_html = format_priority_outgoing_alert_html(prio_alert)
+        self.assertIn("PRIORITY OUTGOING ALERT", prio_html)
+        self.assertIn("Treasury &lt;Main&gt;", prio_html)
+        self.assertIn("$2,500.00", prio_html)
+        self.assertIn("https://bscscan.com/tx/", prio_html)
+
+        inflow_html = format_wallet_inflow_alert_html(prio_alert)
+        self.assertIn("TARGET TOKEN INCREASE", inflow_html)
+
+    async def test_wallet_window_report_24h_48h_72h_and_html_format(self) -> None:
+        chains = build_default_chains()
+        db = InMemoryDatabase()
+        price_engine = PriceEngine(chains=chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains, db=db, price_engine=price_engine, alert_callback=_noop
+        )
+
+        wallet_addr = "0x3333333333333333333333333333333333333333"
+        other_addr = "0x4444444444444444444444444444444444444444"
+        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
+
+        # Seed a DB-indexed native transfer
+        await db.claim_wallet_event_if_new(
+            WalletEvent(
+                event_key="native_db_1",
+                tx_hash="0x" + "5" * 64,
+                log_index=0,
+                chain="bsc",
+                wallet_address=wallet_addr,
+                direction="IN",
+                token_symbol="BNB",
+                amount=2.0,
+                amount_usd=1200.0,
+                block_number=990,
+            )
+        )
+
+        async def _mock_est(_c: str, _ts: int) -> tuple[int, int, int, int]:
+            now = int(datetime.now(timezone.utc).timestamp())
+            return 900, now - 48 * 3600, 1000, now
+
+        async def _mock_logs(
+            _chain: Any, _fb: int, _tb: int, _addrs: list[str], topics: list[Any], **_kwargs: Any
+        ) -> list[dict[str, Any]]:
+            # Incoming filter has None at topics[1]
+            if topics[1] is None:
+                return [
+                    {
+                        "address": usdt_bsc,
+                        "topics": [
+                            TOPIC_TRANSFER,
+                            encode_topic_address(other_addr),
+                            encode_topic_address(wallet_addr),
+                        ],
+                        "data": "0x" + _encode_uint256(500 * 10**18),
+                        "transactionHash": "0x" + "6" * 64,
+                        "logIndex": "0x0",
+                        "blockNumber": hex(950),
+                    }
+                ]
+            return [
+                {
+                    "address": usdt_bsc,
+                    "topics": [
+                        TOPIC_TRANSFER,
+                        encode_topic_address(wallet_addr),
+                        encode_topic_address(other_addr),
+                    ],
+                    "data": "0x" + _encode_uint256(300 * 10**18),
+                    "transactionHash": "0x" + "7" * 64,
+                    "logIndex": "0x1",
+                    "blockNumber": hex(980),
+                }
+            ]
+
+        monitor.estimate_block_for_timestamp = _mock_est  # type: ignore[method-assign]
+        monitor._get_logs_adaptive = _mock_logs  # type: ignore[method-assign]
+
+        report = await monitor.fetch_wallet_window_report(
+            "bsc", wallet_addr, hours=48, target_tokens=["ALL"], wallet_label="Vault"
+        )
+        self.assertEqual(report.hours, 48)
+        self.assertEqual(len(report.incoming), 2)  # DB native BNB + on-chain USDT
+        self.assertEqual(len(report.outgoing), 1)  # on-chain USDT
+        self.assertEqual(report.total_in_usd, Decimal("1700.0"))
+        self.assertEqual(report.total_out_usd, Decimal("300.0"))
+
+        html_report = format_wallet_window_report_html(report)
+        self.assertIn("Last 48 Hours", html_report)
+        self.assertIn("$1,700.00", html_report)
+        self.assertIn("$300.00", html_report)
+        self.assertIn("Vault", html_report)
+
+        # Verify decode_transfer_log helper directly
+        frm, to, val = decode_transfer_log(
+            {
+                "topics": [
+                    TOPIC_TRANSFER,
+                    encode_topic_address(other_addr),
+                    encode_topic_address(wallet_addr),
+                ],
+                "data": "0x" + _encode_uint256(12345),
+            }
+        )
+        self.assertEqual(frm.lower(), other_addr)
+        self.assertEqual(to.lower(), wallet_addr)
+        self.assertEqual(val, 12345)
+
+
+class TestOptimizationsAccuracyAndIsolation(unittest.IsolatedAsyncioTestCase):
+    def test_ttl_cache_eviction_and_expiration(self) -> None:
+        cache: TTLCache[str, int] = TTLCache(max_size=2, ttl_seconds=0.05)
+        cache.set("a", 1)
+        cache.set("b", 2)
+        self.assertEqual(cache.get("a"), 1)  # refreshes "a" as MRU
+        cache.set("c", 3)  # evicts LRU "b"
+        self.assertIsNone(cache.get("b"))
+        self.assertEqual(cache.get("a"), 1)
+        self.assertEqual(cache.get("c"), 3)
+        cache.invalidate("a")
+        self.assertIsNone(cache.get("a"))
+
+    def test_exact_decimal_threshold_and_safety(self) -> None:
+        # Binary float would round 999.99999999999999 up to 1000.0; Decimal stays exact!
+        just_below = Decimal("999.9999999999999999")
+        self.assertFalse(meets_usd_threshold(just_below, 1000.0))
+        self.assertTrue(meets_usd_threshold(Decimal("1000.0000000000000000"), 1000.0))
+        self.assertEqual(to_decimal("NaN"), Decimal("0"))
+        self.assertEqual(to_decimal("Infinity"), Decimal("0"))
+        self.assertEqual(to_decimal("1234.5678"), Decimal("1234.5678"))
+
+    async def test_reorg_confirmation_buffer_and_concurrent_fault_isolation(self) -> None:
+        chains = build_default_chains()
+        db = InMemoryDatabase()
+        price_engine = PriceEngine(chains=chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains,
+            db=db,
+            price_engine=price_engine,
+            alert_callback=_noop,
+            confirmation_blocks=3,
+        )
+
+        # Register 1 watched token and 2 native wallets (1 fails RPC, 1 succeeds)
+        tok = await db.upsert_watched_token(
+            WatchedToken(
+                chain="bsc",
+                token_address="0x1111111111111111111111111111111111111111",
+                symbol="TKN",
+                name="Token",
+                decimals=18,
+                pair_address="0x2222222222222222222222222222222222222222",
+                is_active=True,
+                last_checked_block=100,
+            )
+        )
+        bad_wallet = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        good_wallet = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                chain="bsc",
+                wallet_address=bad_wallet,
+                target_tokens=["NATIVE"],
+                min_usd_threshold=100.0,
+                is_active=True,
+                last_checked_block=100,
+            )
+        )
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                chain="bsc",
+                wallet_address=good_wallet,
+                target_tokens=["NATIVE"],
+                min_usd_threshold=100.0,
+                is_active=True,
+                last_checked_block=100,
+            )
+        )
+
+        async def _mock_block(_c: str) -> int:
+            return 110
+
+        async def _mock_logs(*_a: Any, **_k: Any) -> list[Any]:
+            return []
+
+        async def _mock_balance(_c: str, addr: str) -> int:
+            if addr.lower() == bad_wallet:
+                raise RuntimeError("Simulated malformed RPC error on bad wallet")
+            return 5 * 10**18
+
+        monitor.get_latest_block = _mock_block  # type: ignore[method-assign]
+        monitor._get_logs_adaptive = _mock_logs  # type: ignore[method-assign]
+        monitor.get_native_balance = _mock_balance  # type: ignore[method-assign]
+        monitor._reserve_delta_fallback = False
+
+        safe_head = await monitor.poll_chain_once("bsc")
+        # Latest block 110 with confirmation_blocks=3 -> safe_head must be 107
+        self.assertEqual(safe_head, 107)
+
+        updated_tok = await db.get_watched_token_by_id(tok.id or 1)
+        assert updated_tok is not None
+        self.assertEqual(updated_tok.last_checked_block, 107)
+
+        # Good wallet baseline was recorded despite bad_wallet raising an error!
+        self.assertEqual(monitor._last_known_native_balances[("bsc", good_wallet)], 5 * 10**18)
+
+    async def test_adaptive_log_chunk_splitting_and_concurrency(self) -> None:
+        chains = build_default_chains()
+        chains["bsc"].max_log_block_range = 50
+        db = InMemoryDatabase()
+        price_engine = PriceEngine(chains=chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains, db=db, price_engine=price_engine, alert_callback=_noop
+        )
+
+        calls: list[tuple[int, int]] = []
+
+        async def _mock_rpc(method: str, params: list[Any]) -> list[dict[str, Any]]:
+            self.assertEqual(method, "eth_getLogs")
+            f = params[0]
+            s = int(f["fromBlock"], 16)
+            e = int(f["toBlock"], 16)
+            calls.append((s, e))
+            if e - s > 25:
+                from bot.web3_monitor import RPCError
+
+                raise RPCError("block range limit exceeded")
+            return [{"blockNumber": hex(s)}]
+
+        monitor._rpc_pools["bsc"].rpc_call = _mock_rpc  # type: ignore[method-assign]
+        logs = await monitor._get_logs_adaptive(
+            chains["bsc"], 1, 100, ["0x1111111111111111111111111111111111111111"], [TOPIC_TRANSFER], max_concurrency=4
+        )
+        # Split [1..50] -> [1..25], [26..50] and [51..100] -> [51..75], [76..100]
+        self.assertEqual(len(logs), 4)
+        self.assertGreaterEqual(len(calls), 6)
 
 
 if __name__ == "__main__":

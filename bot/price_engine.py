@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Optional
 
 from bot.models import ChainConfig
@@ -92,6 +92,13 @@ class PriceEngine:
         if entry and (time.monotonic() - entry.fetched_at) <= self._ttl:
             return entry.price_usd
         return None
+
+    def invalidate_cache(self, key: Optional[str] = None) -> None:
+        """Clear a specific cached price entry or the entire price cache."""
+        if key is None:
+            self._cache.clear()
+        else:
+            self._cache.pop(key, None)
 
     def _set_cache(self, key: str, price: Decimal, source: str) -> Decimal:
         self._cache[key] = _CachedPrice(
@@ -289,9 +296,9 @@ class PriceEngine:
                 # Choose highest-liquidity pair for the cleanest reference price
                 best = max(
                     matching,
-                    key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0.0),
+                    key=lambda p: to_decimal((p.get("liquidity") or {}).get("usd")),
                 )
-                return Decimal(str(best["priceUsd"]))
+                return to_decimal(best.get("priceUsd"))
         except Exception as exc:
             logger.debug(
                 "DexScreener price lookup failed",
@@ -303,6 +310,24 @@ class PriceEngine:
 # -----------------------------------------------------------------------------
 # Pure Liquidity Valuation Helpers (Decimal-safe)
 # -----------------------------------------------------------------------------
+
+
+def to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
+    """Safely convert numeric or string inputs into a finite Decimal without binary float drift."""
+    if value is None:
+        return default
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else default
+    try:
+        dec = Decimal(str(value).strip())
+        return dec if dec.is_finite() else default
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def meets_usd_threshold(amount_usd: Decimal | float | int, threshold_usd: Decimal | float | int) -> bool:
+    """Exact Decimal threshold comparison (`amount_usd >= threshold_usd`)."""
+    return to_decimal(amount_usd) >= to_decimal(threshold_usd)
 
 
 def raw_to_human(raw_amount: int, decimals: int) -> Decimal:

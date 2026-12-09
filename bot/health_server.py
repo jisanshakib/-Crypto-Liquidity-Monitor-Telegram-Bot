@@ -43,11 +43,19 @@ class HealthServer:
         db_ok = False
         total_tokens = 0
         active_tokens = 0
+        total_wallets = 0
+        active_wallets = 0
+        active_users = 0
+        total_users = 0
         try:
             tokens = await self._db.list_watched_tokens()
+            wallets = await self._db.list_watched_wallets()
+            active_users, total_users = await self._db.count_bot_users()
             db_ok = True
             total_tokens = len(tokens)
             active_tokens = sum(1 for t in tokens if t.is_active)
+            total_wallets = len(wallets)
+            active_wallets = sum(1 for w in wallets if w.is_active)
         except Exception as exc:
             logger.debug("Health check DB query failed", extra={"ctx": {"error": str(exc)}})
 
@@ -65,6 +73,14 @@ class HealthServer:
             "watchlist": {
                 "total": total_tokens,
                 "active": active_tokens,
+            },
+            "wallets": {
+                "total": total_wallets,
+                "active": active_wallets,
+            },
+            "subscribers": {
+                "active": active_users,
+                "total": total_users,
             },
             "workers": telemetry["workers"],
         }

@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Optional
 
-from bot.models import ChainConfig, DexFactoryConfig
+from bot.models import ChainConfig, DexFactoryConfig, TrackedAsset
 
 try:
     from dotenv import load_dotenv
@@ -90,6 +90,7 @@ def build_default_chains() -> dict[str, ChainConfig]:
             "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d": ("USDC", 18),
             "0xe9e7cea3dedca5984780bafc599bd69add087d56": ("BUSD", 18),
             "0xc5f0f7b66764f6ec8c8dff7ba683102295e16409": ("FDUSD", 18),
+            "0x1af3f329e8be154074d8769d1ffa4ee058b1dbc3": ("DAI", 18),
         },
         quote_tokens=[
             "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c",  # WBNB
@@ -249,6 +250,7 @@ def build_default_chains() -> dict[str, ChainConfig]:
             "0xaf88d065e77c8cc2239327c5edb3a432268e5831": ("USDC", 6),
             "0xff970a61a04b1ca14834a43f5de4533ebddb5cc8": ("USDC.e", 6),
             "0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9": ("USDT", 6),
+            "0xda10009cbd5d07dd0cecc66161fc93d7c9000da1": ("DAI", 18),
         },
         quote_tokens=[
             "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",  # WETH
@@ -296,6 +298,7 @@ def build_default_chains() -> dict[str, ChainConfig]:
         stablecoins={
             "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359": ("USDC", 6),
             "0xc2132d05d31c914a87c6611c10748aeb04b58e8f": ("USDT", 6),
+            "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063": ("DAI", 18),
         },
         quote_tokens=[
             "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270",  # WPOL
@@ -362,7 +365,123 @@ def build_default_chains() -> dict[str, ChainConfig]:
         allowed = {c.strip().lower() for c in enabled_raw.split(",") if c.strip()}
         chains = {k: v for k, v in chains.items() if k in allowed}
 
+    # Populate inbuilt tracked assets (Native + Stablecoins) & env extra tokens per chain
+    _populate_chain_tracked_assets(chains)
     return chains
+
+
+def _populate_chain_tracked_assets(chains: dict[str, ChainConfig]) -> None:
+    """Populate `chain.builtin_tokens` with native coins, built-in stablecoins, and env overrides."""
+    env_aliases = {
+        "bsc": ("BSC_EXTRA_TOKENS",),
+        "base": ("BASE_EXTRA_TOKENS",),
+        "ethereum": ("ETH_EXTRA_TOKENS", "ETHEREUM_EXTRA_TOKENS"),
+        "arbitrum": ("ARB_EXTRA_TOKENS", "ARBITRUM_EXTRA_TOKENS"),
+        "polygon": ("POLYGON_EXTRA_TOKENS",),
+    }
+
+    for key, chain in chains.items():
+        assets: dict[str, TrackedAsset] = {
+            "NATIVE": TrackedAsset(
+                key="NATIVE",
+                symbol=chain.native_symbol,
+                name=f"{chain.name} Native ({chain.native_symbol})",
+                decimals=18,
+                address=None,
+                is_native=True,
+                is_stablecoin=False,
+            )
+        }
+        for addr_lower, (sym, dec) in chain.stablecoins.items():
+            norm_lower = addr_lower.lower()
+            assets[norm_lower] = TrackedAsset(
+                key=norm_lower,
+                symbol=sym,
+                name=f"{sym} Stablecoin",
+                decimals=int(dec),
+                address=norm_lower,
+                is_native=False,
+                is_stablecoin=True,
+            )
+
+        # Per-chain comma-separated env var: `SYMBOL:0xAddr:18` or `0xAddr`
+        var_names = env_aliases.get(key, (f"{key.upper()}_EXTRA_TOKENS",))
+        for var_name in var_names:
+            raw_csv = os.getenv(var_name, "").strip()
+            if not raw_csv:
+                continue
+            for entry in raw_csv.split(","):
+                item = entry.strip()
+                if not item:
+                    continue
+                parts = [p.strip() for p in item.split(":")]
+                if len(parts) == 1 and parts[0].startswith("0x") and len(parts[0]) == 42:
+                    addr_l = parts[0].lower()
+                    assets[addr_l] = TrackedAsset(
+                        key=addr_l,
+                        symbol=f"TKN-{addr_l[2:6].upper()}",
+                        name=f"Custom Token {addr_l[:8]}",
+                        decimals=18,
+                        address=addr_l,
+                    )
+                elif len(parts) >= 2 and parts[1].startswith("0x") and len(parts[1]) == 42:
+                    sym = parts[0].upper()
+                    addr_l = parts[1].lower()
+                    dec = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 18
+                    assets[addr_l] = TrackedAsset(
+                        key=addr_l,
+                        symbol=sym,
+                        name=sym,
+                        decimals=dec,
+                        address=addr_l,
+                    )
+
+        chain.builtin_tokens = assets
+
+    # Global EXTRA_TOKENS_JSON supporting either:
+    #   [{"chain": "bsc", "address": "0x...", "symbol": "CAKE", "decimals": 18, ...}]
+    # or {"bsc": [{"address": "0x...", "symbol": "CAKE", "decimals": 18}]}
+    extra_json_raw = os.getenv("EXTRA_TOKENS_JSON", "").strip()
+    if extra_json_raw:
+        try:
+            parsed = json.loads(extra_json_raw)
+        except Exception as exc:
+            raise ValueError(f"Invalid EXTRA_TOKENS_JSON configuration: {exc}") from exc
+
+        entries: list[tuple[str, dict[str, object]]] = []
+        if isinstance(parsed, list):
+            for obj in parsed:
+                if isinstance(obj, dict) and obj.get("chain") and obj.get("address"):
+                    entries.append((str(obj["chain"]).lower(), obj))
+        elif isinstance(parsed, dict):
+            for chain_k, tok_list in parsed.items():
+                if isinstance(tok_list, list):
+                    for obj in tok_list:
+                        if isinstance(obj, dict) and obj.get("address"):
+                            entries.append((str(chain_k).lower(), obj))
+
+        for chain_k, obj in entries:
+            chain_obj = chains.get(chain_k)
+            if chain_obj is None:
+                continue
+            addr_l = str(obj["address"]).strip().lower()
+            if not (addr_l.startswith("0x") and len(addr_l) == 42):
+                continue
+            sym = str(obj.get("symbol") or f"TKN-{addr_l[2:6].upper()}")
+            name = str(obj.get("name") or sym)
+            dec = int(obj.get("decimals") if obj.get("decimals") is not None else 18)
+            is_stable = bool(obj.get("is_stablecoin", False))
+            chain_obj.builtin_tokens[addr_l] = TrackedAsset(
+                key=addr_l,
+                symbol=sym,
+                name=name,
+                decimals=dec,
+                address=addr_l,
+                is_native=False,
+                is_stablecoin=is_stable,
+            )
+            if is_stable:
+                chain_obj.stablecoins[addr_l] = (sym, dec)
 
 
 @dataclass
@@ -375,6 +494,9 @@ class Settings:
     database_url: str
 
     default_min_usd: float = 1000.0
+    default_wallet_min_usd: float = 500.0
+    priority_outgoing_enabled: bool = True
+    priority_outgoing_min_usd: float = 500.0
     port: int = 8080
     host: str = "0.0.0.0"
 
@@ -394,6 +516,7 @@ class Settings:
     rpc_timeout_seconds: float = 12.0
     rpc_cooldown_seconds: float = 30.0
     max_catchup_blocks: int = 2000
+    confirmation_blocks: int = 0
     reserve_delta_fallback_enabled: bool = True
 
     # Price cache tuning
@@ -457,6 +580,10 @@ class Settings:
             alert_chat_id=alert_chat_id,
             database_url=database_url,
             default_min_usd=_parse_float_env("DEFAULT_MIN_USD", 1000.0),
+            default_wallet_min_usd=_parse_float_env("DEFAULT_WALLET_MIN_USD", 500.0),
+            priority_outgoing_enabled=os.getenv("PRIORITY_OUTGOING_ENABLED", "true").lower()
+            in ("1", "true", "yes"),
+            priority_outgoing_min_usd=_parse_float_env("PRIORITY_OUTGOING_MIN_USD", 500.0),
             port=_parse_int_env("PORT", 8080),
             host=os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0",
             db_pool_min_size=_parse_int_env("DB_POOL_MIN_SIZE", 1),
@@ -470,6 +597,7 @@ class Settings:
             rpc_timeout_seconds=_parse_float_env("RPC_TIMEOUT_SECONDS", 12.0),
             rpc_cooldown_seconds=_parse_float_env("RPC_COOLDOWN_SECONDS", 30.0),
             max_catchup_blocks=_parse_int_env("MAX_CATCHUP_BLOCKS", 2000),
+            confirmation_blocks=max(0, _parse_int_env("CONFIRMATION_BLOCKS", 0)),
             reserve_delta_fallback_enabled=os.getenv("RESERVE_DELTA_FALLBACK", "true").lower()
             in ("1", "true", "yes"),
             price_cache_ttl_seconds=_parse_float_env("PRICE_CACHE_TTL_SECONDS", 60.0),

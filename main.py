@@ -12,7 +12,7 @@ from bot.config import Settings
 from bot.database import PostgresDatabase
 from bot.health_server import HealthServer
 from bot.logging_config import setup_logging
-from bot.models import LiquidityAlert
+from bot.models import LiquidityAlert, WalletAlert
 from bot.price_engine import PriceEngine
 from bot.telegram_admin import TelegramAdminBot
 from bot.watchdog import WatchdogSupervisor
@@ -50,6 +50,8 @@ async def run_application(settings: Optional[Settings] = None) -> None:
             admin_id=cfg.admin_id,
             default_alert_chat_id=cfg.alert_chat_id,
             default_min_usd=cfg.default_min_usd,
+            priority_outgoing_enabled=cfg.priority_outgoing_enabled,
+            priority_outgoing_min_usd=cfg.priority_outgoing_min_usd,
         )
         logger.info(
             "PostgreSQL connection pool verified and bot_config loaded",
@@ -92,18 +94,25 @@ async def run_application(settings: Optional[Settings] = None) -> None:
             return False
         return await telegram_bot_ref[0].send_liquidity_alert(alert)
 
+    async def _dispatch_wallet_alert(alert: WalletAlert) -> bool:
+        if not telegram_bot_ref:
+            return False
+        return await telegram_bot_ref[0].send_wallet_alert(alert)
+
     # 3. Initialize Web3 Monitor, Telegram Admin Bot, and Health Server
     monitor = Web3LiquidityMonitor(
         chains=cfg.chains,
         db=db,
         price_engine=price_engine,
         alert_callback=_dispatch_alert,
+        wallet_alert_callback=_dispatch_wallet_alert,
         poll_interval_seconds=cfg.poll_interval_seconds,
         ws_ping_interval_seconds=cfg.ws_ping_interval_seconds,
         ws_ping_timeout_seconds=cfg.ws_ping_timeout_seconds,
         rpc_timeout_seconds=cfg.rpc_timeout_seconds,
         rpc_cooldown_seconds=cfg.rpc_cooldown_seconds,
         max_catchup_blocks=cfg.max_catchup_blocks,
+        confirmation_blocks=cfg.confirmation_blocks,
         reserve_delta_fallback_enabled=cfg.reserve_delta_fallback_enabled,
     )
     await monitor.start()

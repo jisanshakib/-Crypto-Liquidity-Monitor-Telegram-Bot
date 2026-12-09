@@ -17,6 +17,19 @@ def utc_now_iso() -> str:
 
 
 @dataclass
+class TrackedAsset:
+    """Inbuilt or env-configured asset (native coin or ERC-20 token) on an EVM chain."""
+
+    key: str  # "NATIVE" or lowercase contract address "0x..."
+    symbol: str
+    name: str
+    decimals: int = 18
+    address: Optional[str] = None  # None for native asset
+    is_native: bool = False
+    is_stablecoin: bool = False
+
+
+@dataclass
 class DexFactoryConfig:
     """Configuration for a Uniswap V2-compatible DEX factory on a chain."""
 
@@ -47,6 +60,7 @@ class ChainConfig:
     chainlink_native_usd_feed: Optional[str] = None
     block_time_seconds: float = 3.0
     max_log_block_range: int = 500
+    builtin_tokens: dict[str, TrackedAsset] = field(default_factory=dict)  # key ("NATIVE" | lower_addr) -> TrackedAsset
 
 
 @dataclass
@@ -165,6 +179,8 @@ class BotConfig:
     admin_id: int
     alert_chat_id: int
     default_min_usd: float = 1000.0
+    priority_outgoing_enabled: bool = True
+    priority_outgoing_min_usd: float = 500.0
     id: int = 1
     updated_at: Optional[str] = None
 
@@ -175,6 +191,200 @@ class BotConfig:
             admin_id=int(data["admin_id"]),
             alert_chat_id=int(data["alert_chat_id"]),
             default_min_usd=float(data.get("default_min_usd", 1000.0)),
+            priority_outgoing_enabled=bool(data.get("priority_outgoing_enabled", True)),
+            priority_outgoing_min_usd=float(data.get("priority_outgoing_min_usd", 500.0)),
+            updated_at=data.get("updated_at"),
+        )
+
+
+@dataclass
+class WatchedWallet:
+    """Row representation of the `watched_wallets` table (target wallet/contract rules)."""
+
+    chain: str
+    wallet_address: str
+    label: Optional[str] = None
+    target_tokens: list[str] = field(default_factory=lambda: ["ALL"])
+    min_usd_threshold: float = 500.0
+    priority_outgoing_enabled: bool = True
+    priority_outgoing_threshold: Optional[float] = None
+    is_active: bool = True
+    last_checked_block: int = 0
+    id: Optional[int] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WatchedWallet":
+        raw_targets = data.get("target_tokens")
+        if isinstance(raw_targets, str):
+            import json as _json
+
+            try:
+                raw_targets = _json.loads(raw_targets)
+            except Exception:
+                raw_targets = ["ALL"]
+        targets = [str(t) for t in raw_targets] if isinstance(raw_targets, list) and raw_targets else ["ALL"]
+        prio_thresh = data.get("priority_outgoing_threshold")
+        return cls(
+            id=data.get("id"),
+            chain=str(data["chain"]).lower(),
+            wallet_address=str(data["wallet_address"]),
+            label=data.get("label") or None,
+            target_tokens=targets,
+            min_usd_threshold=float(data.get("min_usd_threshold") or 0.0),
+            priority_outgoing_enabled=bool(data.get("priority_outgoing_enabled", True)),
+            priority_outgoing_threshold=float(prio_thresh) if prio_thresh is not None else None,
+            is_active=bool(data.get("is_active", True)),
+            last_checked_block=int(data.get("last_checked_block") or 0),
+            created_at=data.get("created_at"),
+            updated_at=data.get("updated_at"),
+        )
+
+
+@dataclass
+class WalletEvent:
+    """Row representation of `wallet_events` (deduplicated wallet inflow/outflow history)."""
+
+    event_key: str
+    tx_hash: str
+    log_index: int
+    chain: str
+    wallet_address: str
+    direction: str  # "IN" | "OUT"
+    token_symbol: str
+    amount: float
+    amount_usd: float
+    block_number: int
+    block_timestamp: str = field(default_factory=utc_now_iso)
+    counterparty: Optional[str] = None
+    token_address: Optional[str] = None
+    alert_sent: bool = False
+    is_priority_outgoing: bool = False
+    id: Optional[int] = None
+    created_at: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WalletEvent":
+        return cls(
+            id=data.get("id"),
+            event_key=str(data["event_key"]),
+            tx_hash=str(data["tx_hash"]),
+            log_index=int(data.get("log_index") or 0),
+            chain=str(data["chain"]).lower(),
+            wallet_address=str(data["wallet_address"]),
+            direction=str(data["direction"]).upper(),
+            counterparty=data.get("counterparty") or None,
+            token_symbol=str(data["token_symbol"]),
+            token_address=data.get("token_address") or None,
+            amount=float(data.get("amount") or 0.0),
+            amount_usd=float(data.get("amount_usd") or 0.0),
+            block_number=int(data.get("block_number") or 0),
+            block_timestamp=str(data.get("block_timestamp") or utc_now_iso()),
+            alert_sent=bool(data.get("alert_sent", False)),
+            is_priority_outgoing=bool(data.get("is_priority_outgoing", False)),
+            created_at=data.get("created_at"),
+        )
+
+
+@dataclass
+class WalletAlert:
+    """Structured wallet token-increase or priority-outgoing alert payload."""
+
+    direction: str  # "IN" | "OUT"
+    is_priority_outgoing: bool
+    chain: str
+    chain_name: str
+    wallet_address: str
+    wallet_label: Optional[str]
+    counterparty: Optional[str]
+    token_symbol: str
+    token_name: str
+    token_address: Optional[str]
+    amount: Decimal
+    amount_usd: Decimal
+    threshold_usd: float
+    tx_hash: str
+    log_index: int
+    block_number: int
+    block_timestamp: str
+    explorer_url: str
+
+
+@dataclass
+class WalletTransferRecord:
+    """Single incoming or outgoing transfer item in a 24h/48h/72h wallet window report."""
+
+    direction: str  # "IN" | "OUT"
+    token_symbol: str
+    token_address: Optional[str]
+    amount: Decimal
+    amount_usd: Decimal
+    tx_hash: str
+    counterparty: Optional[str]
+    block_number: int
+    block_timestamp: str
+
+
+@dataclass
+class WalletWindowReport:
+    """Aggregated 24h / 48h / 72h incoming & outgoing report for a target wallet."""
+
+    chain: str
+    chain_name: str
+    wallet_address: str
+    wallet_label: Optional[str]
+    hours: int
+    explorer_url: str
+    from_block: int
+    to_block: int
+    incoming: list[WalletTransferRecord] = field(default_factory=list)
+    outgoing: list[WalletTransferRecord] = field(default_factory=list)
+    total_in_usd: Decimal = Decimal("0")
+    total_out_usd: Decimal = Decimal("0")
+    in_totals_by_token: dict[str, Decimal] = field(default_factory=dict)
+    out_totals_by_token: dict[str, Decimal] = field(default_factory=dict)
+    note: Optional[str] = None
+
+
+@dataclass
+class BotAdmin:
+    """Row representation of the `bot_admins` table (delegated admins managed by Owner)."""
+
+    user_id: int
+    added_by: int
+    label: Optional[str] = None
+    created_at: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "BotAdmin":
+        return cls(
+            user_id=int(data["user_id"]),
+            added_by=int(data["added_by"]),
+            label=data.get("label") or None,
+            created_at=data.get("created_at"),
+        )
+
+
+@dataclass
+class BotUser:
+    """Row representation of the `bot_users` table (public opt-in DM subscribers)."""
+
+    chat_id: int
+    username: Optional[str] = None
+    first_name: Optional[str] = None
+    is_active: bool = True
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "BotUser":
+        return cls(
+            chat_id=int(data["chat_id"]),
+            username=data.get("username") or None,
+            first_name=data.get("first_name") or None,
+            is_active=bool(data.get("is_active", True)),
+            created_at=data.get("created_at"),
             updated_at=data.get("updated_at"),
         )
 

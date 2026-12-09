@@ -1,4 +1,4 @@
-"""Admin-only Telegram Control Panel and real-time Liquidity Alert dispatcher."""
+"""Role-based Telegram Control Panel (Owner/Admin), Public DM Opt-In, and Alert Broadcaster."""
 
 from __future__ import annotations
 
@@ -16,8 +16,13 @@ from bot.models import (
     LiquidityAlert,
     LiquiditySnapshot,
     TokenMetadata,
+    TrackedAsset,
+    WalletAlert,
+    WalletWindowReport,
     WatchedToken,
+    WatchedWallet,
 )
+from bot.price_engine import to_decimal
 from bot.watchdog import HeartbeatCallback, WatchdogSupervisor
 from bot.web3_monitor import Web3LiquidityMonitor, is_valid_evm_address, normalize_address
 
@@ -38,10 +43,21 @@ except ImportError:  # pragma: no cover - allows importing formatters/gating in 
     InlineKeyboardMarkup = None  # type: ignore[assignment]
     Update = None  # type: ignore[assignment]
     ParseMode = None  # type: ignore[assignment]
-    BadRequest = Exception  # type: ignore[assignment]
-    Forbidden = Exception  # type: ignore[assignment]
-    RetryAfter = Exception  # type: ignore[assignment]
-    TelegramError = Exception  # type: ignore[assignment]
+
+    class TelegramError(Exception):  # type: ignore[no-redef]
+        pass
+
+    class BadRequest(TelegramError):  # type: ignore[no-redef]
+        pass
+
+    class Forbidden(TelegramError):  # type: ignore[no-redef]
+        pass
+
+    class RetryAfter(TelegramError):  # type: ignore[no-redef]
+        def __init__(self, retry_after: float = 1.0) -> None:
+            super().__init__(f"Retry after {retry_after}s")
+            self.retry_after = retry_after
+
     Application = None  # type: ignore[assignment]
     CallbackQueryHandler = None  # type: ignore[assignment]
     CommandHandler = None  # type: ignore[assignment]
@@ -52,10 +68,14 @@ except ImportError:  # pragma: no cover - allows importing formatters/gating in 
 logger = logging.getLogger("bot.telegram_admin")
 
 WATCHLIST_PAGE_SIZE = 6
+BROADCAST_CONCURRENCY = 15
+BROADCAST_BATCH_SIZE = 20
+BROADCAST_PACING_SECONDS = 0.04
+SYNC_BROADCAST_THRESHOLD = 25
 
 
 # =============================================================================
-# Formatting Helpers (Pure, HTML-Safe, Easily Testable)
+# Formatting Helpers (Pure, Decimal-Safe, HTML-Safe, Easily Testable)
 # =============================================================================
 
 
@@ -69,68 +89,77 @@ def short_addr(address: Optional[str]) -> str:
     return f"{address[:6]}…{address[-4:]}"
 
 
-def fmt_usd(amount: Decimal | float) -> str:
-    val = float(amount)
-    if val >= 1_000_000:
+def fmt_usd(amount: Decimal | float | int) -> str:
+    val = to_decimal(amount)
+    if val >= Decimal("1"):
         return f"${val:,.2f}"
-    if val >= 1.0:
-        return f"${val:,.2f}"
-    if val > 0:
+    if val > Decimal("0"):
         return f"${val:,.6f}"
     return "$0.00"
 
 
-def fmt_token_qty(amount: Decimal | float) -> str:
-    val = float(amount)
-    if val >= 1_000_000_000:
-        return f"{val / 1_000_000_000:.2f}B"
-    if val >= 1_000_000:
-        return f"{val / 1_000_000:.2f}M"
-    if val >= 1_000:
+def fmt_token_qty(amount: Decimal | float | int) -> str:
+    val = to_decimal(amount)
+    if val >= Decimal("1000000000"):
+        return f"{val / Decimal('1000000000'):.2f}B"
+    if val >= Decimal("1000000"):
+        return f"{val / Decimal('1000000'):.2f}M"
+    if val >= Decimal("1000"):
         return f"{val:,.2f}"
-    if val >= 1:
+    if val >= Decimal("1"):
         return f"{val:,.4f}"
-    if val > 0:
+    if val > Decimal("0"):
         return f"{val:.6f}"
     return "0"
 
 
 def format_liquidity_alert_html(alert: LiquidityAlert) -> str:
-    """Render a rich HTML Telegram alert for PairCreated / Mint / Reserve Surge events."""
+    """Render a clean, modern, easy-to-scan HTML liquidity alert message."""
     if alert.event_type == "PAIR_CREATED":
-        header = "🆕 <b>NEW DEX LIQUIDITY PAIR CREATED</b>"
+        badge = "🆕 <b>NEW DEX PAIR CREATED</b>"
     elif alert.event_type == "RESERVE_INCREASE":
-        header = "📈 <b>LIQUIDITY RESERVE SURGE DETECTED</b>"
+        badge = "📈 <b>LIQUIDITY RESERVE SURGE</b>"
     else:
-        header = "🚨 <b>NEW LIQUIDITY ADDED</b>"
+        badge = "💧 <b>NEW LIQUIDITY ADDED</b>"
 
     tx_is_real = alert.tx_hash.startswith("0x") and len(alert.tx_hash) == 66
     tx_link = (
-        f'<a href="{alert.explorer_url}/tx/{alert.tx_hash}">View Tx</a>'
+        f'<a href="{esc(alert.explorer_url)}/tx/{esc(alert.tx_hash)}">View Tx</a>'
         if tx_is_real
-        else f"Block #{alert.block_number}"
+        else f"Block #{alert.block_number:,}"
     )
-    pair_link = f'<a href="{alert.explorer_url}/address/{alert.pair_address}">Pair Contract</a>'
-    dex_link = (
-        f'<a href="https://dexscreener.com/{alert.dexscreener_chain}/{alert.pair_address}">'
+    pair_explorer_link = (
+        f'<a href="{esc(alert.explorer_url)}/address/{esc(alert.pair_address)}">'
+        f"{esc(short_addr(alert.pair_address))}</a>"
+    )
+    token_explorer_link = (
+        f'<a href="{esc(alert.explorer_url)}/token/{esc(alert.token_address)}">Token Explorer</a>'
+    )
+    dex_chart_link = (
+        f'<a href="https://dexscreener.com/{esc(alert.dexscreener_chain)}/{esc(alert.pair_address)}">'
         f"DexScreener</a>"
     )
 
+    added_detail = f"<code>{fmt_token_qty(alert.added_quote_amount)} {esc(alert.quote_symbol)}</code>"
+    if alert.added_token_amount > 0:
+        added_detail += (
+            f" + <code>{fmt_token_qty(alert.added_token_amount)} {esc(alert.token_symbol)}</code>"
+        )
+
     lines = [
-        header,
+        f"{badge}  ·  <b>{esc(alert.chain_name)}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"🪙 <b>{esc(alert.token_name)}</b> (<b>${esc(alert.token_symbol)}</b>)",
         "",
-        f"🪙 <b>Token:</b> {esc(alert.token_name)} (<b>${esc(alert.token_symbol)}</b>)",
-        f"⛓️ <b>Chain:</b> {esc(alert.chain_name)}",
-        f"🏦 <b>DEX:</b> {esc(alert.dex_name)}",
-        f"📄 <b>Token CA:</b> <code>{esc(alert.token_address)}</code>",
-        f"💧 <b>Pair:</b> <code>{esc(alert.pair_address)}</code>",
-        "",
-        f"➕ <b>Added Liquidity:</b> <b>{fmt_token_qty(alert.added_quote_amount)} {esc(alert.quote_symbol)}</b> "
-        f"(<b>{fmt_usd(alert.added_usd)}</b>)",
+        f"➕ <b>Added Liquidity:</b> <b>{fmt_usd(alert.added_usd)}</b>",
+        f"   └ {added_detail}",
         f"🏦 <b>Total Pool Liquidity:</b> <b>{fmt_usd(alert.total_pool_usd)}</b>",
-        f"🎯 <b>Alert Threshold:</b> {fmt_usd(alert.min_usd_threshold)}",
         "",
-        f"🔗 {tx_link}  |  {pair_link}  |  {dex_link}",
+        f"🏛️ <b>DEX:</b> {esc(alert.dex_name)}",
+        f"📄 <b>Token CA:</b> <code>{esc(alert.token_address)}</code>",
+        f"🔗 <b>Pair:</b> {pair_explorer_link} · <code>{esc(alert.pair_address)}</code>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"🔍 {tx_link}  •  📈 {dex_chart_link}  •  🔎 {token_explorer_link}",
     ]
     return "\n".join(lines)
 
@@ -178,7 +207,9 @@ def format_live_liquidity_summary_html(
     return "\n".join(lines)
 
 
-def format_single_liquidity_html(snap: LiquiditySnapshot, explorer_url: str, dexscreener_chain: str) -> str:
+def format_single_liquidity_html(
+    snap: LiquiditySnapshot, explorer_url: str, dexscreener_chain: str
+) -> str:
     """Format detailed real-time liquidity card for a single contract address."""
     if snap.error:
         return (
@@ -189,9 +220,10 @@ def format_single_liquidity_html(snap: LiquiditySnapshot, explorer_url: str, dex
             f"⚠️ <b>Status:</b> {esc(snap.error)}"
         )
 
-    pair_link = f'<a href="{explorer_url}/address/{snap.pair_address}">Explorer</a>'
+    pair_link = f'<a href="{esc(explorer_url)}/address/{esc(snap.pair_address)}">Explorer</a>'
     ds_link = (
-        f'<a href="https://dexscreener.com/{dexscreener_chain}/{snap.pair_address}">DexScreener</a>'
+        f'<a href="https://dexscreener.com/{esc(dexscreener_chain)}/{esc(snap.pair_address)}">'
+        f"DexScreener</a>"
     )
     return (
         f"🔎 <b>Live Liquidity Report</b>\n\n"
@@ -210,28 +242,207 @@ def format_single_liquidity_html(snap: LiquiditySnapshot, explorer_url: str, dex
     )
 
 
+def format_wallet_inflow_alert_html(alert: WalletAlert) -> str:
+    """Render a clean HTML alert for a Target Wallet/Contract Token Increase (Incoming)."""
+    wallet_title = (
+        f"{esc(alert.wallet_label)} (<code>{esc(short_addr(alert.wallet_address))}</code>)"
+        if alert.wallet_label
+        else f"<code>{esc(short_addr(alert.wallet_address))}</code>"
+    )
+    tx_is_real = alert.tx_hash.startswith("0x") and len(alert.tx_hash) == 66
+    tx_link = (
+        f'<a href="{esc(alert.explorer_url)}/tx/{esc(alert.tx_hash)}">View Tx</a>'
+        if tx_is_real
+        else f"Block #{alert.block_number:,}"
+    )
+    wallet_link = f'<a href="{esc(alert.explorer_url)}/address/{esc(alert.wallet_address)}">Wallet Explorer</a>'
+
+    lines = [
+        f"📥 <b>TARGET TOKEN INCREASE</b>  ·  <b>{esc(alert.chain_name)}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"🎯 <b>Target Wallet:</b> {wallet_title}",
+        f"📄 <b>Address:</b> <code>{esc(alert.wallet_address)}</code>",
+        "",
+        f"🪙 <b>Received:</b> <b>+{fmt_token_qty(alert.amount)} {esc(alert.token_symbol)}</b> (<b>{fmt_usd(alert.amount_usd)}</b>)",
+        f"⚡ <b>Alert Threshold:</b> ≥ {fmt_usd(alert.threshold_usd)}",
+    ]
+    if alert.counterparty:
+        from_link = (
+            f'<a href="{esc(alert.explorer_url)}/address/{esc(alert.counterparty)}">'
+            f"{esc(short_addr(alert.counterparty))}</a>"
+        )
+        lines.append(f"⬅️ <b>From:</b> {from_link}")
+    if alert.token_address:
+        lines.append(f"🏷️ <b>Token CA:</b> <code>{esc(alert.token_address)}</code>")
+
+    lines.extend(
+        [
+            "━━━━━━━━━━━━━━━━━━",
+            f"🔍 {tx_link}  •  🔎 {wallet_link}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_priority_outgoing_alert_html(alert: WalletAlert) -> str:
+    """Render an individual, high-visibility Priority Outgoing Alert for Admins and Users."""
+    wallet_title = (
+        f"{esc(alert.wallet_label)} (<code>{esc(short_addr(alert.wallet_address))}</code>)"
+        if alert.wallet_label
+        else f"<code>{esc(short_addr(alert.wallet_address))}</code>"
+    )
+    tx_is_real = alert.tx_hash.startswith("0x") and len(alert.tx_hash) == 66
+    tx_link = (
+        f'<a href="{esc(alert.explorer_url)}/tx/{esc(alert.tx_hash)}">View Tx</a>'
+        if tx_is_real
+        else f"Block #{alert.block_number:,}"
+    )
+    wallet_link = f'<a href="{esc(alert.explorer_url)}/address/{esc(alert.wallet_address)}">Wallet Explorer</a>'
+    ts_short = alert.block_timestamp[:19].replace("T", " ") + " UTC" if alert.block_timestamp else ""
+
+    lines = [
+        f"🚨 <b>PRIORITY OUTGOING ALERT</b>  ·  <b>{esc(alert.chain_name)}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"🎯 <b>Monitored Wallet:</b> {wallet_title}",
+        f"📄 <b>Address:</b> <code>{esc(alert.wallet_address)}</code>",
+        "",
+        f"📤 <b>Outgoing Amount:</b> <b>-{fmt_token_qty(alert.amount)} {esc(alert.token_symbol)}</b> (<b>{fmt_usd(alert.amount_usd)}</b>)",
+        f"⚡ <b>Priority Threshold:</b> ≥ {fmt_usd(alert.threshold_usd)}",
+    ]
+    if alert.counterparty:
+        to_link = (
+            f'<a href="{esc(alert.explorer_url)}/address/{esc(alert.counterparty)}">'
+            f"{esc(short_addr(alert.counterparty))}</a>"
+        )
+        lines.append(f"➡️ <b>Recipient:</b> {to_link} · <code>{esc(alert.counterparty)}</code>")
+    if alert.token_address:
+        lines.append(f"🏷️ <b>Token CA:</b> <code>{esc(alert.token_address)}</code>")
+    if ts_short:
+        lines.append(f"🕒 <b>Time:</b> <code>{esc(ts_short)}</code>")
+
+    lines.extend(
+        [
+            "━━━━━━━━━━━━━━━━━━",
+            f"🔍 {tx_link}  •  🔎 {wallet_link}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def format_wallet_window_report_html(report: WalletWindowReport, max_items: int = 10) -> str:
+    """Render a clean 24h / 48h / 72h Incoming & Outgoing Transaction Report."""
+    title_addr = (
+        f"{esc(report.wallet_label)} (<code>{esc(short_addr(report.wallet_address))}</code>)"
+        if report.wallet_label
+        else f"<code>{esc(short_addr(report.wallet_address))}</code>"
+    )
+
+    def _fmt_token_totals(totals: dict[str, Decimal]) -> str:
+        if not totals:
+            return "<i>None</i>"
+        parts = [f"<code>{fmt_token_qty(qty)} {esc(sym)}</code>" for sym, qty in sorted(totals.items())]
+        return ", ".join(parts[:6])
+
+    def _fmt_tx_line(rec: Any, prefix: str) -> str:
+        ts_str = rec.block_timestamp[5:16].replace("T", " ") if len(rec.block_timestamp) >= 16 else ""
+        usd_part = f" ({fmt_usd(rec.amount_usd)})" if rec.amount_usd > 0 else ""
+        tx_is_real = rec.tx_hash.startswith("0x") and len(rec.tx_hash) == 66
+        link = (
+            f'<a href="{esc(report.explorer_url)}/tx/{esc(rec.tx_hash)}">Tx</a>'
+            if tx_is_real
+            else f"#{rec.block_number}"
+        )
+        return (
+            f"  {prefix} <b>{fmt_token_qty(rec.amount)} {esc(rec.token_symbol)}</b>{usd_part} "
+            f"· <code>{esc(ts_str)}</code> · {link}"
+        )
+
+    lines = [
+        f"📊 <b>Wallet Activity — Last {report.hours} Hours</b>  ·  <b>{esc(report.chain_name)}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"🎯 <b>Wallet:</b> {title_addr}",
+        f"📄 <code>{esc(report.wallet_address)}</code>",
+        f"🧱 <b>Blocks:</b> <code>{report.from_block:,}</code> → <code>{report.to_block:,}</code>",
+        "",
+        "<b>📈 Window Summary:</b>",
+        f"📥 <b>Incoming ({len(report.incoming)}):</b> <b>{fmt_usd(report.total_in_usd)}</b>",
+        f"   └ {_fmt_token_totals(report.in_totals_by_token)}",
+        f"📤 <b>Outgoing ({len(report.outgoing)}):</b> <b>{fmt_usd(report.total_out_usd)}</b>",
+        f"   └ {_fmt_token_totals(report.out_totals_by_token)}",
+        "",
+        f"<b>📥 Incoming Transactions ({len(report.incoming)}):</b>",
+    ]
+    if not report.incoming:
+        lines.append("  <i>No incoming transfers in this window.</i>")
+    else:
+        for rec in report.incoming[:max_items]:
+            lines.append(_fmt_tx_line(rec, "•"))
+        if len(report.incoming) > max_items:
+            lines.append(f"  <i>…and {len(report.incoming) - max_items} more incoming tx(s)</i>")
+
+    lines.append("")
+    lines.append(f"<b>📤 Outgoing Transactions ({len(report.outgoing)}):</b>")
+    if not report.outgoing:
+        lines.append("  <i>No outgoing transfers in this window.</i>")
+    else:
+        for rec in report.outgoing[:max_items]:
+            lines.append(_fmt_tx_line(rec, "•"))
+        if len(report.outgoing) > max_items:
+            lines.append(f"  <i>…and {len(report.outgoing) - max_items} more outgoing tx(s)</i>")
+
+    if report.note:
+        lines.append("")
+        lines.append(f"ℹ️ <i>{esc(report.note)}</i>")
+
+    rendered = "\n".join(lines)
+    if len(rendered) > 3950:
+        rendered = rendered[:3920] + "\n<i>…(output truncated to Telegram limit)</i>"
+    return rendered
+
+
+def _is_permanent_delivery_error(exc: Exception) -> bool:
+    """Detect Telegram errors indicating a user blocked the bot or deleted their account."""
+    if isinstance(exc, Forbidden):
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "bot was blocked by the user",
+            "user is deactivated",
+            "chat not found",
+            "bot can't initiate conversation",
+        )
+    )
+
+
 # =============================================================================
-# Admin Input Flow State Machine
+# Per-Admin Input Flow State Machine
 # =============================================================================
 
 
 @dataclass
 class _AdminFlowState:
-    mode: str  # "add_addr" | "add_threshold" | "quick_addr" | "edit_threshold" | "set_alert_chat" | "set_default_min"
+    mode: str  # "add_addr" | "add_threshold" | "quick_addr" | "edit_threshold" | "set_alert_chat" | "set_default_min" | "add_admin" | "wadd_addr" | "wadd_tokens" | "wadd_thresh" | "wedit_thresh" | "wedit_prio" | "set_prio_min"
     chain: Optional[str] = None
     token_address: Optional[str] = None
     metadata: Optional[TokenMetadata] = None
     discovered_pairs: list[DiscoveredPair] = field(default_factory=list)
     token_id: Optional[int] = None
+    wallet_id: Optional[int] = None
+    wallet_address: Optional[str] = None
+    wallet_label: Optional[str] = None
+    available_assets: list[TrackedAsset] = field(default_factory=list)
+    selected_asset_keys: list[str] = field(default_factory=list)
 
 
 # =============================================================================
-# Telegram Admin Controller
+# Telegram Controller (Owner / Admin / Public Subscribers)
 # =============================================================================
 
 
 class TelegramAdminBot:
-    """Admin-only Telegram bot managing watchlist, live liquidity, settings, and alerts."""
+    """Role-aware Telegram bot with Owner/Admin controls, public DM opt-in, and alert broadcasting."""
 
     def __init__(
         self,
@@ -246,63 +457,253 @@ class TelegramAdminBot:
         self._monitor = monitor
         self._watchdog = watchdog
         self._app: Optional[Any] = None
-        self._flow: Optional[_AdminFlowState] = None
-        self._last_quick_check: Optional[tuple[str, str]] = None
+        self._flows: dict[int, _AdminFlowState] = {}
+        self._last_quick_checks: dict[int, tuple[str, str]] = {}
+        self._delegated_admin_ids: set[int] = set()
+        self._broadcast_tasks: set[asyncio.Task[Any]] = set()
+        self._broadcast_sem = asyncio.Semaphore(BROADCAST_CONCURRENCY)
 
-    def is_admin(self, user_id: Optional[int]) -> bool:
-        """Strictly verify whether `user_id` matches the configured `ADMIN_ID`."""
+    # -------------------------------------------------------------------------
+    # Role Hierarchy: Owner (ADMIN_ID) > Delegated Admin (bot_admins) > User
+    # -------------------------------------------------------------------------
+    def is_owner(self, user_id: Optional[int]) -> bool:
+        """Return True strictly for the Owner configured via ADMIN_ID."""
         return user_id is not None and int(user_id) == int(self._settings.admin_id)
 
+    async def refresh_admin_cache(self) -> set[int]:
+        """Reload delegated admin IDs from Postgres into memory."""
+        try:
+            admins = await self._db.list_bot_admins()
+            self._delegated_admin_ids = {int(a.user_id) for a in admins}
+        except Exception as exc:
+            logger.debug("Failed to refresh bot_admins cache", extra={"ctx": {"error": str(exc)}})
+        return self._delegated_admin_ids
+
+    async def is_admin(self, user_id: Optional[int]) -> bool:
+        """Return True if `user_id` is the Owner or a persisted delegated Admin."""
+        if user_id is None:
+            return False
+        uid = int(user_id)
+        if self.is_owner(uid):
+            return True
+        try:
+            delegated = await self._db.is_delegated_admin(uid)
+            if delegated:
+                self._delegated_admin_ids.add(uid)
+            else:
+                self._delegated_admin_ids.discard(uid)
+            return delegated
+        except Exception:
+            return uid in self._delegated_admin_ids
+
+    async def get_user_role(self, user_id: Optional[int]) -> str:
+        """Return `'owner'`, `'admin'`, or `'user'`."""
+        if self.is_owner(user_id):
+            return "owner"
+        if await self.is_admin(user_id):
+            return "admin"
+        return "user"
+
     # -------------------------------------------------------------------------
-    # Public Alert Dispatcher (Called by Web3LiquidityMonitor)
+    # Public Alert Dispatcher & Rate-Limited DM Broadcaster
     # -------------------------------------------------------------------------
+    async def _send_single_message(
+        self,
+        chat_id: int,
+        html_body: str,
+        *,
+        is_user_dm: bool,
+    ) -> bool:
+        """Deliver one HTML alert with RetryAfter handling and Forbidden auto-deactivation."""
+        if self._app is None:
+            return False
+
+        parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
+        async with self._broadcast_sem:
+            for attempt in range(1, 4):
+                try:
+                    await self._app.bot.send_message(
+                        chat_id=chat_id,
+                        text=html_body,
+                        parse_mode=parse_mode,
+                        disable_web_page_preview=True,
+                    )
+                    if is_user_dm and BROADCAST_PACING_SECONDS > 0:
+                        await asyncio.sleep(BROADCAST_PACING_SECONDS)
+                    return True
+                except RetryAfter as exc:
+                    wait_s = float(getattr(exc, "retry_after", 2.0))
+                    await asyncio.sleep(min(wait_s, 15.0))
+                except Exception as exc:
+                    if _is_permanent_delivery_error(exc):
+                        if is_user_dm:
+                            try:
+                                await self._db.set_bot_user_active(chat_id, False)
+                            except Exception:
+                                pass
+                            logger.info(
+                                "Deactivated unreachable subscriber DM",
+                                extra={"ctx": {"chat_id": chat_id, "reason": str(exc)[:120]}},
+                            )
+                        else:
+                            logger.error(
+                                "Alert destination chat rejected message",
+                                extra={"ctx": {"chat_id": chat_id, "error": str(exc)[:150]}},
+                            )
+                        return False
+                    if attempt >= 3:
+                        logger.warning(
+                            "Alert delivery failed after retries",
+                            extra={"ctx": {"chat_id": chat_id, "error": str(exc)[:150]}},
+                        )
+                        return False
+                    await asyncio.sleep(1.0 * attempt)
+        return False
+
+    async def _deliver_chunked_broadcast(
+        self,
+        recipients: list[tuple[int, bool]],
+        html_body: str,
+        *,
+        log_event: str,
+        log_ctx: dict[str, Any],
+    ) -> int:
+        """Deliver an alert in controlled batches with bounded concurrency & per-recipient isolation."""
+        if not recipients:
+            return 0
+        delivered = 0
+        for idx in range(0, len(recipients), BROADCAST_BATCH_SIZE):
+            batch = recipients[idx : idx + BROADCAST_BATCH_SIZE]
+            results = await asyncio.gather(
+                *[
+                    self._send_single_message(cid, html_body, is_user_dm=is_dm)
+                    for cid, is_dm in batch
+                ],
+                return_exceptions=True,
+            )
+            delivered += sum(1 for r in results if r is True)
+
+        logger.info(
+            log_event,
+            extra={"ctx": {**log_ctx, "delivered": delivered, "targeted": len(recipients)}},
+        )
+        return delivered
+
+    async def _dispatch_broadcast(
+        self,
+        recipients: list[tuple[int, bool]],
+        html_body: str,
+        *,
+        task_name: str,
+        log_event: str,
+        log_ctx: dict[str, Any],
+    ) -> bool:
+        """Send synchronously for small lists or offload large DM fan-outs to an isolated task."""
+        if not recipients:
+            return False
+        if len(recipients) <= SYNC_BROADCAST_THRESHOLD:
+            delivered = await self._deliver_chunked_broadcast(
+                recipients, html_body, log_event=log_event, log_ctx=log_ctx
+            )
+            return delivered > 0
+
+        primary_recipient = recipients[0]
+        remaining = recipients[1:]
+        primary_ok = await self._send_single_message(
+            primary_recipient[0], html_body, is_user_dm=primary_recipient[1]
+        )
+        task = asyncio.create_task(
+            self._deliver_chunked_broadcast(
+                remaining, html_body, log_event=log_event, log_ctx=log_ctx
+            ),
+            name=task_name,
+        )
+        self._broadcast_tasks.add(task)
+        task.add_done_callback(self._broadcast_tasks.discard)
+        return primary_ok or bool(remaining)
+
+    async def _build_broadcast_recipients(
+        self, *, include_all_admins: bool
+    ) -> list[tuple[int, bool]]:
+        """Build ordered, deduplicated `(chat_id, is_user_dm)` recipient list."""
+        cfg = await self._db.get_bot_config()
+        primary_chat_id = cfg.alert_chat_id if cfg else self._settings.alert_chat_id
+
+        active_users = []
+        try:
+            active_users = await self._db.list_active_bot_users()
+        except Exception as exc:
+            logger.warning(
+                "Failed to load opted-in bot_users; falling back to primary recipients",
+                extra={"ctx": {"error": str(exc)}},
+            )
+
+        user_dm_ids = {int(u.chat_id) for u in active_users}
+        target_ids: list[int] = [int(primary_chat_id)]
+
+        if include_all_admins:
+            target_ids.append(int(self._settings.admin_id))
+            try:
+                admins = await self._db.list_bot_admins()
+                target_ids.extend(int(a.user_id) for a in admins)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to load bot_admins for priority alert",
+                    extra={"ctx": {"error": str(exc)}},
+                )
+
+        target_ids.extend(int(u.chat_id) for u in active_users)
+        ordered_unique = list(dict.fromkeys(target_ids))
+        return [(cid, cid in user_dm_ids) for cid in ordered_unique]
+
     async def send_liquidity_alert(self, alert: LiquidityAlert) -> bool:
-        """Send an instant HTML liquidity alert to the configured alert chat ID."""
+        """Broadcast a formatted liquidity alert to `alert_chat_id` and all opted-in `bot_users`."""
         if self._app is None:
             logger.warning("Telegram app not ready; cannot send alert yet")
             return False
 
-        cfg = await self._db.get_bot_config()
-        chat_id = cfg.alert_chat_id if cfg else self._settings.alert_chat_id
+        recipients = await self._build_broadcast_recipients(include_all_admins=False)
         html_body = format_liquidity_alert_html(alert)
+        return await self._dispatch_broadcast(
+            recipients,
+            html_body,
+            task_name=f"broadcast:{alert.chain}:{alert.token_symbol}",
+            log_event="Liquidity alert broadcast completed",
+            log_ctx={
+                "event": alert.event_type,
+                "chain": alert.chain,
+                "symbol": alert.token_symbol,
+                "added_usd": str(alert.added_usd.quantize(Decimal("0.01"))),
+            },
+        )
 
-        for attempt in range(1, 4):
-            try:
-                await self._app.bot.send_message(
-                    chat_id=chat_id,
-                    text=html_body,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-                logger.info(
-                    "Sent Telegram liquidity alert",
-                    extra={
-                        "ctx": {
-                            "chat_id": chat_id,
-                            "event": alert.event_type,
-                            "chain": alert.chain,
-                            "symbol": alert.token_symbol,
-                            "added_usd": round(float(alert.added_usd), 2),
-                        }
-                    },
-                )
-                return True
-            except RetryAfter as exc:
-                wait_s = float(getattr(exc, "retry_after", 2.0))
-                await asyncio.sleep(min(wait_s, 15.0))
-            except (Forbidden, BadRequest) as exc:
-                logger.error(
-                    "Telegram rejected alert message",
-                    extra={"ctx": {"chat_id": chat_id, "error": str(exc)}},
-                )
-                return False
-            except Exception as exc:
-                logger.warning(
-                    "Transient error sending Telegram alert",
-                    extra={"ctx": {"attempt": attempt, "error": str(exc)}},
-                )
-                await asyncio.sleep(1.5 * attempt)
-        return False
+    async def send_wallet_alert(self, alert: WalletAlert) -> bool:
+        """Broadcast a Target Wallet Inflow Alert or individual Priority Outgoing Alert."""
+        if self._app is None:
+            logger.warning("Telegram app not ready; cannot send wallet alert yet")
+            return False
+
+        recipients = await self._build_broadcast_recipients(
+            include_all_admins=alert.is_priority_outgoing
+        )
+        html_body = (
+            format_priority_outgoing_alert_html(alert)
+            if alert.is_priority_outgoing
+            else format_wallet_inflow_alert_html(alert)
+        )
+        return await self._dispatch_broadcast(
+            recipients,
+            html_body,
+            task_name=f"wallet_broadcast:{alert.chain}:{alert.direction}:{alert.token_symbol}",
+            log_event="Wallet alert broadcast completed",
+            log_ctx={
+                "direction": alert.direction,
+                "priority_outgoing": alert.is_priority_outgoing,
+                "chain": alert.chain,
+                "symbol": alert.token_symbol,
+                "amount_usd": str(alert.amount_usd.quantize(Decimal("0.01"))),
+            },
+        )
 
     # -------------------------------------------------------------------------
     # Supervised Worker Lifecycle
@@ -313,7 +714,9 @@ class TelegramAdminBot:
 
         app = Application.builder().token(self._settings.telegram_bot_token).build()
 
-        app.add_handler(CommandHandler(["start", "admin"], self._cmd_admin))
+        app.add_handler(CommandHandler("start", self._cmd_start))
+        app.add_handler(CommandHandler("stop", self._cmd_stop))
+        app.add_handler(CommandHandler("admin", self._cmd_admin))
         app.add_handler(CommandHandler("live", self._cmd_live))
         app.add_handler(CommandHandler("health", self._cmd_health))
         app.add_handler(CallbackQueryHandler(self._on_callback))
@@ -323,6 +726,7 @@ class TelegramAdminBot:
 
     async def run(self, heartbeat: HeartbeatCallback) -> None:
         """Run Telegram polling lifecycle inside the WatchdogSupervisor."""
+        await self.refresh_admin_cache()
         app = self._build_application()
         self._app = app
 
@@ -333,7 +737,7 @@ class TelegramAdminBot:
             allowed_updates=["message", "callback_query"],
             drop_pending_updates=True,
         )
-        logger.info("Telegram admin bot polling started")
+        logger.info("Telegram bot polling started")
         heartbeat("running", None)
 
         try:
@@ -343,6 +747,11 @@ class TelegramAdminBot:
                 heartbeat("running", None)
                 await asyncio.sleep(15.0)
         finally:
+            if self._broadcast_tasks:
+                for task in list(self._broadcast_tasks):
+                    task.cancel()
+                await asyncio.gather(*self._broadcast_tasks, return_exceptions=True)
+                self._broadcast_tasks.clear()
             try:
                 if app.updater and app.updater.running:
                     await app.updater.stop()
@@ -359,23 +768,37 @@ class TelegramAdminBot:
         )
 
     # -------------------------------------------------------------------------
-    # Menu Builders
+    # Menu Builders (Role-Aware)
     # -------------------------------------------------------------------------
-    def _main_menu_keyboard(self) -> Any:
+    def _main_menu_keyboard(self, *, is_owner: bool) -> Any:
+        rows = [
+            [
+                InlineKeyboardButton("➕ Add Token", callback_data="menu:add"),
+                InlineKeyboardButton("📋 Manage Watchlist", callback_data="menu:watchlist:0"),
+            ],
+            [
+                InlineKeyboardButton("👛 Add Wallet", callback_data="menu:add_wallet"),
+                InlineKeyboardButton("🎯 Target Wallets", callback_data="menu:wallets:0"),
+            ],
+            [
+                InlineKeyboardButton("📊 Live Liquidity (All)", callback_data="menu:live_all"),
+                InlineKeyboardButton("🔎 Quick Live Check", callback_data="menu:quick_check"),
+            ],
+            [
+                InlineKeyboardButton("⚙️ Bot & Alert Settings", callback_data="menu:settings"),
+                InlineKeyboardButton("🩺 System Health", callback_data="menu:health"),
+            ],
+        ]
+        if is_owner:
+            rows.append([InlineKeyboardButton("👑 Manage Admins", callback_data="adm:list")])
+        return InlineKeyboardMarkup(rows)
+
+    def _public_user_keyboard(self, *, is_active: bool) -> Any:
+        toggle_label = "🔕 Pause Liquidity Alerts" if is_active else "🔔 Resume Liquidity Alerts"
         return InlineKeyboardMarkup(
             [
-                [
-                    InlineKeyboardButton("➕ Add Token", callback_data="menu:add"),
-                    InlineKeyboardButton("📋 Manage Watchlist", callback_data="menu:watchlist:0"),
-                ],
-                [
-                    InlineKeyboardButton("📊 Live Liquidity (All)", callback_data="menu:live_all"),
-                    InlineKeyboardButton("🔎 Quick Live Check", callback_data="menu:quick_check"),
-                ],
-                [
-                    InlineKeyboardButton("⚙️ Bot & Alert Settings", callback_data="menu:settings"),
-                    InlineKeyboardButton("🩺 System Health", callback_data="menu:health"),
-                ],
+                [InlineKeyboardButton(toggle_label, callback_data="usr:toggle")],
+                [InlineKeyboardButton("🔄 Refresh Status", callback_data="usr:status")],
             ]
         )
 
@@ -397,21 +820,50 @@ class TelegramAdminBot:
         rows.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")])
         return InlineKeyboardMarkup(rows)
 
-    async def _render_main_menu_text(self) -> str:
+    async def _render_main_menu_text(self, *, is_owner: bool) -> str:
         tokens = await self._db.list_watched_tokens()
-        active = sum(1 for t in tokens if t.is_active)
+        active_tokens = sum(1 for t in tokens if t.is_active)
+        wallets = await self._db.list_watched_wallets()
+        active_wallets = sum(1 for w in wallets if w.is_active)
+        active_users, total_users = await self._db.count_bot_users()
+        admins = await self._db.list_bot_admins()
         cfg = await self._db.get_bot_config()
         alert_chat = cfg.alert_chat_id if cfg else self._settings.alert_chat_id
         default_min = cfg.default_min_usd if cfg else self._settings.default_min_usd
+        prio_on = cfg.priority_outgoing_enabled if cfg else self._settings.priority_outgoing_enabled
+        prio_min = cfg.priority_outgoing_min_usd if cfg else self._settings.priority_outgoing_min_usd
         chains_str = ", ".join(c.name for c in self._settings.chains.values())
+        role_badge = "👑 Owner" if is_owner else "🛡️ Admin"
 
         return (
-            "📡 <b>Crypto Liquidity Radar — Admin Panel</b>\n\n"
-            f"📋 <b>Watchlist:</b> {active} active / {len(tokens)} total\n"
+            f"📡 <b>Crypto Liquidity & Wallet Radar — Control Panel</b>\n"
+            f"🔐 <b>Role:</b> {role_badge}\n\n"
+            f"📋 <b>DEX Watchlist:</b> {active_tokens} active / {len(tokens)} total\n"
+            f"🎯 <b>Target Wallets:</b> {active_wallets} active / {len(wallets)} total\n"
+            f"👥 <b>DM Subscribers:</b> {active_users} active / {total_users} total\n"
+            f"🛡️ <b>Delegated Admins:</b> {len(admins)}\n"
+            f"🚨 <b>Priority Outgoing:</b> {'🟢 ON' if prio_on else '🔴 OFF'} (≥ {fmt_usd(prio_min)})\n"
             f"📢 <b>Alert Chat ID:</b> <code>{alert_chat}</code>\n"
             f"🎯 <b>Default Min Threshold:</b> {fmt_usd(default_min)}\n"
             f"⛓️ <b>Chains:</b> {esc(chains_str)}\n\n"
             "Choose an action below:"
+        )
+
+    async def _render_public_user_text(self, first_name: Optional[str], is_active: bool) -> str:
+        tokens = await self._db.list_watched_tokens(active_only=True)
+        greeting = f"Hi <b>{esc(first_name)}</b>!" if first_name else "Welcome!"
+        status_line = (
+            "🔔 <b>Inbox Alerts:</b> <b>ACTIVE</b> — You will receive real-time DM notifications "
+            "whenever qualifying new liquidity is added."
+            if is_active
+            else "🔕 <b>Inbox Alerts:</b> <b>PAUSED</b> — Tap below or send /start anytime to resume."
+        )
+        return (
+            f"💧 <b>Crypto Liquidity Radar</b>\n\n"
+            f"{greeting}\n"
+            f"{status_line}\n\n"
+            f"📡 <b>Currently Monitored Tokens:</b> <b>{len(tokens)}</b>\n"
+            f"Commands: /start (enable alerts) · /stop (pause alerts)"
         )
 
     async def _safe_edit(self, query: Any, text: str, reply_markup: Any = None) -> None:
@@ -427,39 +879,128 @@ class TelegramAdminBot:
                 raise
 
     # -------------------------------------------------------------------------
-    # Command Handlers (Admin-Only)
+    # Access Control Helpers
     # -------------------------------------------------------------------------
     async def _deny_if_not_admin(self, update: Any) -> bool:
         user = update.effective_user
-        if not self.is_admin(user.id if user else None):
+        uid = user.id if user else None
+        if not await self.is_admin(uid):
             if update.callback_query:
-                await update.callback_query.answer("⛔ Admin access only.", show_alert=True)
+                await update.callback_query.answer("⛔ Admin access required.", show_alert=True)
             elif update.effective_message:
                 await update.effective_message.reply_text(
-                    "⛔ Access denied. This control panel is restricted to the bot administrator."
+                    "⛔ Access denied. Admin controls are restricted to authorized administrators.\n"
+                    "Use /start to manage your personal DM liquidity alerts."
                 )
             logger.warning(
-                "Blocked unauthorized Telegram access attempt",
-                extra={"ctx": {"user_id": user.id if user else None}},
+                "Blocked unauthorized admin access attempt",
+                extra={"ctx": {"user_id": uid}},
             )
             return True
         return False
 
-    async def _cmd_admin(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
-        if await self._deny_if_not_admin(update):
+    async def _deny_if_not_owner(self, update: Any) -> bool:
+        user = update.effective_user
+        uid = user.id if user else None
+        if not self.is_owner(uid):
+            if update.callback_query:
+                await update.callback_query.answer(
+                    "👑 Owner privilege required for admin management.", show_alert=True
+                )
+            elif update.effective_message:
+                await update.effective_message.reply_text(
+                    "👑 Access denied. Only the Bot Owner can manage Admins."
+                )
+            logger.warning(
+                "Blocked non-owner admin-management attempt",
+                extra={"ctx": {"user_id": uid}},
+            )
+            return True
+        return False
+
+    async def _register_dm_subscriber(self, update: Any, *, is_active: bool = True) -> None:
+        """Persist a user's DM chat_id in `bot_users` when they interact in private chat."""
+        chat = update.effective_chat
+        user = update.effective_user
+        if chat is None or user is None:
             return
-        self._flow = None
-        text = await self._render_main_menu_text()
+        if getattr(chat, "type", "private") != "private":
+            return
+        try:
+            await self._db.upsert_bot_user(
+                chat_id=chat.id,
+                username=getattr(user, "username", None),
+                first_name=getattr(user, "first_name", None),
+                is_active=is_active,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist bot_users opt-in",
+                extra={"ctx": {"chat_id": chat.id, "error": str(exc)}},
+            )
+
+    # -------------------------------------------------------------------------
+    # Command Handlers
+    # -------------------------------------------------------------------------
+    async def _cmd_start(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        uid = user.id if user else None
+
+        # Always register/reactivate private DM users for inbox alerts
+        await self._register_dm_subscriber(update, is_active=True)
+
+        if await self.is_admin(uid):
+            assert uid is not None
+            self._flows.pop(uid, None)
+            owner = self.is_owner(uid)
+            text = await self._render_main_menu_text(is_owner=owner)
+            await update.effective_message.reply_text(
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_menu_keyboard(is_owner=owner),
+            )
+            return
+
+        # Regular user welcome & opt-in confirmation
+        first_name = getattr(user, "first_name", None) if user else None
+        text = await self._render_public_user_text(first_name, is_active=True)
         await update.effective_message.reply_text(
             text=text,
             parse_mode=ParseMode.HTML,
-            reply_markup=self._main_menu_keyboard(),
+            reply_markup=self._public_user_keyboard(is_active=True),
+        )
+
+    async def _cmd_stop(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        chat = update.effective_chat
+        if chat is not None and getattr(chat, "type", "private") == "private":
+            await self._register_dm_subscriber(update, is_active=False)
+        first_name = getattr(user, "first_name", None) if user else None
+        text = await self._render_public_user_text(first_name, is_active=False)
+        await update.effective_message.reply_text(
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._public_user_keyboard(is_active=False),
+        )
+
+    async def _cmd_admin(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self._deny_if_not_admin(update):
+            return
+        uid = int(update.effective_user.id)
+        self._flows.pop(uid, None)
+        owner = self.is_owner(uid)
+        text = await self._render_main_menu_text(is_owner=owner)
+        await update.effective_message.reply_text(
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._main_menu_keyboard(is_owner=owner),
         )
 
     async def _cmd_live(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._deny_if_not_admin(update):
             return
-        self._flow = None
+        uid = int(update.effective_user.id)
+        self._flows.pop(uid, None)
         msg = await update.effective_message.reply_text("⏳ Fetching live on-chain liquidity…")
         text, kb = await self._build_live_all_view()
         await msg.edit_text(
@@ -482,6 +1023,36 @@ class TelegramAdminBot:
     # -------------------------------------------------------------------------
     # View Builders
     # -------------------------------------------------------------------------
+    async def _build_admin_management_view(self) -> tuple[str, Any]:
+        """Owner-only view listing Owner and all delegated Admins with revoke controls."""
+        admins = await self._db.list_bot_admins()
+        lines = [
+            "👑 <b>Admin Role Management (Owner Only)</b>",
+            "",
+            f"👑 <b>Owner:</b> <code>{self._settings.admin_id}</code> (Full Access)",
+            "",
+        ]
+        rows: list[list[Any]] = []
+        if not admins:
+            lines.append("<i>No delegated Admins added yet.</i>")
+        else:
+            lines.append("<b>Delegated Admins:</b>")
+            for adm in admins:
+                lbl = f" — {esc(adm.label)}" if adm.label else ""
+                lines.append(f"• 🛡️ <code>{adm.user_id}</code>{lbl}")
+                btn_label = f"🗑️ Revoke {adm.label or adm.user_id}"
+                rows.append(
+                    [InlineKeyboardButton(btn_label[:48], callback_data=f"adm:delask:{adm.user_id}")]
+                )
+
+        rows.append(
+            [
+                InlineKeyboardButton("➕ Add Admin", callback_data="adm:add"),
+                InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home"),
+            ]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
     async def _build_watchlist_view(self, page: int) -> tuple[str, Any]:
         tokens = await self._db.list_watched_tokens()
         if not tokens:
@@ -601,12 +1172,20 @@ class TelegramAdminBot:
                 admin_id=self._settings.admin_id,
                 alert_chat_id=self._settings.alert_chat_id,
                 default_min_usd=self._settings.default_min_usd,
+                priority_outgoing_enabled=self._settings.priority_outgoing_enabled,
+                priority_outgoing_min_usd=self._settings.priority_outgoing_min_usd,
             )
+        active_users, total_users = await self._db.count_bot_users()
+        prio_badge = "🟢 ON" if cfg.priority_outgoing_enabled else "🔴 OFF"
+        prio_btn = "🔕 Disable Priority Outgoing" if cfg.priority_outgoing_enabled else "🚨 Enable Priority Outgoing"
         text = (
             "⚙️ <b>Bot & Alert Settings</b>\n\n"
-            f"👤 <b>Admin ID:</b> <code>{cfg.admin_id}</code>\n"
-            f"📢 <b>Alert Destination Chat ID:</b> <code>{cfg.alert_chat_id}</code>\n"
+            f"👑 <b>Owner ID:</b> <code>{cfg.admin_id}</code>\n"
+            f"📢 <b>Primary Alert Chat ID:</b> <code>{cfg.alert_chat_id}</code>\n"
+            f"👥 <b>Opted-In User DMs:</b> {active_users} active / {total_users} total\n"
             f"🎯 <b>Global Default Min USD:</b> <b>{fmt_usd(cfg.default_min_usd)}</b>\n"
+            f"🚨 <b>Priority Outgoing Alerts:</b> {prio_badge}\n"
+            f"⚡ <b>Priority Outgoing Min USD:</b> <b>{fmt_usd(cfg.priority_outgoing_min_usd)}</b>\n"
             f"⏱️ <b>Poll Interval:</b> {self._settings.poll_interval_seconds}s"
         )
         kb = InlineKeyboardMarkup(
@@ -616,6 +1195,10 @@ class TelegramAdminBot:
                     InlineKeyboardButton("💵 Update Default Min USD", callback_data="set:default_min"),
                 ],
                 [
+                    InlineKeyboardButton(prio_btn, callback_data="set:prio_toggle"),
+                    InlineKeyboardButton("⚡ Priority Outgoing USD", callback_data="set:prio_min"),
+                ],
+                [
                     InlineKeyboardButton("🧪 Send Test Alert", callback_data="set:test_alert"),
                     InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home"),
                 ],
@@ -623,18 +1206,195 @@ class TelegramAdminBot:
         )
         return text, kb
 
+    # -------------------------------------------------------------------------
+    # Target Wallet View Builders
+    # -------------------------------------------------------------------------
+    def _format_wallet_targets_label(self, chain_key: str, targets: list[str]) -> str:
+        if not targets or any(t.upper() == "ALL" for t in targets):
+            return "All Tracked Tokens (Native + Stablecoins + Custom)"
+        chain = self._settings.chains.get(chain_key.lower())
+        labels: list[str] = []
+        for t in targets:
+            if t.upper() == "NATIVE":
+                labels.append(chain.native_symbol if chain else "NATIVE")
+            elif chain and t.lower() in chain.builtin_tokens:
+                labels.append(chain.builtin_tokens[t.lower()].symbol)
+            else:
+                labels.append(short_addr(t))
+        return ", ".join(labels)
+
+    async def _build_wallet_list_view(self, page: int) -> tuple[str, Any]:
+        wallets = await self._db.list_watched_wallets()
+        if not wallets:
+            kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("👛 Add First Target Wallet", callback_data="menu:add_wallet")],
+                    [InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")],
+                ]
+            )
+            return (
+                "🎯 <b>Target Wallets / Contracts</b>\n\n"
+                "No target wallets tracked yet. Tap <b>👛 Add First Target Wallet</b> to monitor token inflows & priority outflows.",
+                kb,
+            )
+
+        total_pages = max(1, (len(wallets) + WATCHLIST_PAGE_SIZE - 1) // WATCHLIST_PAGE_SIZE)
+        page = max(0, min(page, total_pages - 1))
+        chunk = wallets[page * WATCHLIST_PAGE_SIZE : (page + 1) * WATCHLIST_PAGE_SIZE]
+
+        lines = [f"🎯 <b>Target Wallets / Contracts</b> (Page {page + 1}/{total_pages})", ""]
+        rows: list[list[Any]] = []
+        for w in chunk:
+            icon = "🟢" if w.is_active else "⏸️"
+            title = w.label or short_addr(w.wallet_address)
+            prio_icon = "🚨" if w.priority_outgoing_enabled else "🔕"
+            lines.append(
+                f"{icon} <b>{esc(title)}</b> [{esc(w.chain.upper())}] — "
+                f"In ≥ {fmt_usd(w.min_usd_threshold)} · {prio_icon}"
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{icon} {title[:20]} ({w.chain.upper()}) · {fmt_usd(w.min_usd_threshold)}",
+                        callback_data=f"wal:view:{w.id}:{page}",
+                    )
+                ]
+            )
+
+        nav: list[Any] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"menu:wallets:{page - 1}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"menu:wallets:{page + 1}"))
+        if nav:
+            rows.append(nav)
+
+        rows.append(
+            [
+                InlineKeyboardButton("👛 Add Wallet", callback_data="menu:add_wallet"),
+                InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home"),
+            ]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    async def _build_wallet_detail_view(self, wallet_id: int, page: int = 0) -> tuple[str, Any]:
+        w = await self._db.get_watched_wallet_by_id(wallet_id)
+        if not w:
+            return await self._build_wallet_list_view(page)
+
+        cfg = await self._db.get_bot_config()
+        chain = self._settings.chains.get(w.chain)
+        chain_name = chain.name if chain else w.chain.upper()
+        status_label = "🟢 Active" if w.is_active else "⏸️ Paused"
+        toggle_label = "⏸️ Pause" if w.is_active else "▶️ Resume"
+        targets_str = self._format_wallet_targets_label(w.chain, w.target_tokens)
+
+        global_prio_on = cfg.priority_outgoing_enabled if cfg else self._settings.priority_outgoing_enabled
+        global_prio_usd = cfg.priority_outgoing_min_usd if cfg else self._settings.priority_outgoing_min_usd
+        eff_prio_usd = w.priority_outgoing_threshold if w.priority_outgoing_threshold is not None else global_prio_usd
+        prio_status = (
+            f"🟢 ON (≥ {fmt_usd(eff_prio_usd)})"
+            if (global_prio_on and w.priority_outgoing_enabled)
+            else "🔴 OFF"
+        )
+
+        title = f"{esc(w.label)} — " if w.label else ""
+        text = (
+            f"🎯 <b>{title}Target Wallet Details</b>\n\n"
+            f"📡 <b>Status:</b> {status_label}\n"
+            f"⛓️ <b>Chain:</b> {esc(chain_name)}\n"
+            f"📄 <b>Address:</b> <code>{esc(w.wallet_address)}</code>\n"
+            f"🪙 <b>Target Tokens:</b> {esc(targets_str)}\n"
+            f"📥 <b>Inflow Min Threshold:</b> <b>{fmt_usd(w.min_usd_threshold)}</b>\n"
+            f"🚨 <b>Priority Outgoing:</b> {prio_status}\n"
+            f"🧱 <b>Last Synced Block:</b> <code>{w.last_checked_block:,}</code>\n\n"
+            "Select a time window below to inspect recent Incoming & Outgoing transactions:"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🕒 24 Hours", callback_data=f"wal:tx:{w.id}:24:{page}"),
+                    InlineKeyboardButton("🕒 48 Hours", callback_data=f"wal:tx:{w.id}:48:{page}"),
+                    InlineKeyboardButton("🕒 72 Hours", callback_data=f"wal:tx:{w.id}:72:{page}"),
+                ],
+                [
+                    InlineKeyboardButton(toggle_label, callback_data=f"wal:toggle:{w.id}:{page}"),
+                    InlineKeyboardButton("💵 Inflow USD", callback_data=f"wal:thresh:{w.id}:{page}"),
+                ],
+                [
+                    InlineKeyboardButton("🚨 Priority Outgoing", callback_data=f"wal:prio:{w.id}:{page}"),
+                    InlineKeyboardButton("🗑️ Remove", callback_data=f"wal:delask:{w.id}:{page}"),
+                ],
+                [InlineKeyboardButton("⬅️ Target Wallets", callback_data=f"menu:wallets:{page}")],
+            ]
+        )
+        return text, kb
+
+    def _build_wallet_token_picker(self, flow: _AdminFlowState) -> tuple[str, Any]:
+        chain = self._settings.chains[flow.chain or "bsc"]
+        selected = set(flow.selected_asset_keys)
+        all_selected = "ALL" in selected or not selected
+
+        rows: list[list[Any]] = [
+            [
+                InlineKeyboardButton(
+                    f"{'✅' if all_selected else '⬜'} 🌐 All Tracked Tokens on {chain.name}",
+                    callback_data="wtok:all",
+                )
+            ]
+        ]
+
+        row: list[Any] = []
+        for idx, asset in enumerate(flow.available_assets[:14]):
+            checked = "✅" if (not all_selected and asset.key in selected) else "⬜"
+            tag = "🪙" if asset.is_native else ("💵" if asset.is_stablecoin else "🏷️")
+            row.append(
+                InlineKeyboardButton(
+                    f"{checked} {tag} {asset.symbol}",
+                    callback_data=f"wtok:tog:{idx}",
+                )
+            )
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+
+        rows.append(
+            [
+                InlineKeyboardButton("➡️ Continue to Threshold", callback_data="wtok:done"),
+                InlineKeyboardButton("❌ Cancel", callback_data="menu:home"),
+            ]
+        )
+        sel_summary = (
+            "All Tracked Tokens (Native + Stablecoins + Custom)"
+            if all_selected
+            else ", ".join(a.symbol for a in flow.available_assets if a.key in selected)
+        )
+        text = (
+            f"👛 <b>Add Target Wallet — Step 3/4 ({esc(chain.name)})</b>\n\n"
+            f"📄 <b>Target:</b> <code>{esc(flow.wallet_address)}</code>\n"
+            f"🪙 <b>Selected Tokens:</b> <b>{esc(sel_summary)}</b>\n\n"
+            "Tap tokens to toggle specific targets, or keep <b>All Tracked Tokens</b> selected:"
+        )
+        return text, InlineKeyboardMarkup(rows)
+
     async def _build_health_view(self) -> tuple[str, Any]:
         tel = self._watchdog.get_telemetry()
         db_ok = await self._db.ping()
-        status_badge = "🟢 HEALTHY" if (tel["overall_status"] == "healthy" and db_ok) else "🟡 DEGRADED"
+        active_users, total_users = await self._db.count_bot_users()
+        status_badge = (
+            "🟢 HEALTHY" if (tel["overall_status"] == "healthy" and db_ok) else "🟡 DEGRADED"
+        )
         uptime_min = round(tel["uptime_seconds"] / 60.0, 1)
 
         lines = [
-            f"🩺 <b>System Health & Watchdog Telemetry</b>",
+            "🩺 <b>System Health & Watchdog Telemetry</b>",
             "",
             f"📡 <b>Overall:</b> {status_badge}",
             f"⏱️ <b>Uptime:</b> {uptime_min} min ({int(tel['uptime_seconds'])}s)",
             f"🗄️ <b>Postgres DB:</b> {'🟢 Connected' if db_ok else '🔴 Unreachable'}",
+            f"👥 <b>DM Subscribers:</b> {active_users} active / {total_users} total",
             "",
             "<b>Supervised Workers:</b>",
         ]
@@ -660,22 +1420,107 @@ class TelegramAdminBot:
     # Callback Query Router
     # -------------------------------------------------------------------------
     async def _on_callback(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
-        if await self._deny_if_not_admin(update):
-            return
-
         query = update.callback_query
-        await query.answer()
         data = str(query.data or "")
         parts = data.split(":")
 
+        # 1. Public user subscription controls (allowed for any user)
+        if parts[0] == "usr":
+            await query.answer()
+            chat = update.effective_chat
+            user = update.effective_user
+            if chat is None or user is None:
+                return
+            existing = await self._db.get_bot_user(chat.id)
+            if data == "usr:toggle":
+                new_active = not (existing.is_active if existing else False)
+                await self._db.upsert_bot_user(
+                    chat_id=chat.id,
+                    username=getattr(user, "username", None),
+                    first_name=getattr(user, "first_name", None),
+                    is_active=new_active,
+                )
+            else:
+                new_active = existing.is_active if existing else True
+            text = await self._render_public_user_text(
+                getattr(user, "first_name", None), is_active=new_active
+            )
+            await self._safe_edit(query, text, self._public_user_keyboard(is_active=new_active))
+            return
+
+        # 2. Owner-only admin management callbacks (strictly Owner only!)
+        if parts[0] == "adm":
+            if await self._deny_if_not_owner(update):
+                return
+            await query.answer()
+            uid = int(update.effective_user.id)
+
+            if data == "adm:list":
+                self._flows.pop(uid, None)
+                text, kb = await self._build_admin_management_view()
+                await self._safe_edit(query, text, kb)
+                return
+
+            if data == "adm:add":
+                self._flows[uid] = _AdminFlowState(mode="add_admin")
+                kb = InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("❌ Cancel", callback_data="adm:list")]]
+                )
+                await self._safe_edit(
+                    query,
+                    "➕ <b>Add New Admin (Owner Only)</b>\n\n"
+                    "Send the Telegram User ID (and optional label) in chat:\n"
+                    "• <code>123456789</code>\n"
+                    "• <code>123456789 Alice</code>",
+                    kb,
+                )
+                return
+
+            if len(parts) == 3 and parts[1] == "delask":
+                target_uid = int(parts[2])
+                kb = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "✅ Yes, Revoke Admin", callback_data=f"adm:delconfirm:{target_uid}"
+                            ),
+                            InlineKeyboardButton("❌ Cancel", callback_data="adm:list"),
+                        ]
+                    ]
+                )
+                await self._safe_edit(
+                    query,
+                    f"🗑️ Revoke Admin privileges for user <code>{target_uid}</code>?",
+                    kb,
+                )
+                return
+
+            if len(parts) == 3 and parts[1] == "delconfirm":
+                target_uid = int(parts[2])
+                if not self.is_owner(target_uid):
+                    await self._db.remove_bot_admin(target_uid)
+                    self._flows.pop(target_uid, None)
+                    await self.refresh_admin_cache()
+                text, kb = await self._build_admin_management_view()
+                await self._safe_edit(query, text, kb)
+                return
+
+        # 3. All remaining callbacks require Owner or Delegated Admin
+        if await self._deny_if_not_admin(update):
+            return
+
+        await query.answer()
+        uid = int(update.effective_user.id)
+        owner = self.is_owner(uid)
+
         if data == "menu:home":
-            self._flow = None
-            text = await self._render_main_menu_text()
-            await self._safe_edit(query, text, self._main_menu_keyboard())
+            self._flows.pop(uid, None)
+            text = await self._render_main_menu_text(is_owner=owner)
+            await self._safe_edit(query, text, self._main_menu_keyboard(is_owner=owner))
             return
 
         if data == "menu:add":
-            self._flow = None
+            self._flows.pop(uid, None)
             await self._safe_edit(
                 query,
                 "➕ <b>Add Token to Watchlist</b>\n\nStep 1/3: Select the blockchain network:",
@@ -688,7 +1533,7 @@ class TelegramAdminBot:
             chain = self._settings.chains.get(chain_key)
             if not chain:
                 return
-            self._flow = _AdminFlowState(mode="add_addr", chain=chain_key)
+            self._flows[uid] = _AdminFlowState(mode="add_addr", chain=chain_key)
             kb = InlineKeyboardMarkup(
                 [[InlineKeyboardButton("❌ Cancel", callback_data="menu:home")]]
             )
@@ -701,19 +1546,20 @@ class TelegramAdminBot:
             return
 
         if parts[0] == "addthresh" and len(parts) == 2:
-            if not self._flow or self._flow.mode != "add_threshold":
+            flow = self._flows.get(uid)
+            if not flow or flow.mode != "add_threshold":
                 await self._safe_edit(
                     query,
                     "Session expired. Please start again.",
-                    self._main_menu_keyboard(),
+                    self._main_menu_keyboard(is_owner=owner),
                 )
                 return
             val = float(parts[1])
-            await self._finalize_add_token(query.message, val, edit_msg=query)
+            await self._finalize_add_token(uid, query.message, val, edit_msg=query)
             return
 
         if data == "menu:quick_check":
-            self._flow = None
+            self._flows.pop(uid, None)
             await self._safe_edit(
                 query,
                 "🔎 <b>Quick Single-Token Live Liquidity Check</b>\n\nSelect the chain:",
@@ -726,7 +1572,7 @@ class TelegramAdminBot:
             chain = self._settings.chains.get(chain_key)
             if not chain:
                 return
-            self._flow = _AdminFlowState(mode="quick_addr", chain=chain_key)
+            self._flows[uid] = _AdminFlowState(mode="quick_addr", chain=chain_key)
             kb = InlineKeyboardMarkup(
                 [[InlineKeyboardButton("❌ Cancel", callback_data="menu:home")]]
             )
@@ -739,42 +1585,325 @@ class TelegramAdminBot:
             return
 
         if data == "quickadd:last":
-            if not self._last_quick_check:
+            last_check = self._last_quick_checks.get(uid)
+            if not last_check:
                 await self._safe_edit(
                     query,
                     "Session expired. Please run Quick Live Check or Add Token again.",
-                    self._main_menu_keyboard(),
+                    self._main_menu_keyboard(is_owner=owner),
                 )
                 return
-            chain_key, addr = self._last_quick_check
-            await self._start_add_threshold_step(query.message, chain_key, addr, edit_query=query)
+            chain_key, addr = last_check
+            await self._start_add_threshold_step(
+                uid, query.message, chain_key, addr, edit_query=query
+            )
             return
 
         if parts[0] == "menu" and len(parts) >= 2 and parts[1] == "watchlist":
-            self._flow = None
+            self._flows.pop(uid, None)
             page = int(parts[2]) if len(parts) >= 3 else 0
             text, kb = await self._build_watchlist_view(page)
             await self._safe_edit(query, text, kb)
             return
 
         if data == "menu:live_all":
-            self._flow = None
-            await self._safe_edit(query, "⏳ Fetching real-time on-chain liquidity for all watchlist tokens…")
+            self._flows.pop(uid, None)
+            await self._safe_edit(
+                query, "⏳ Fetching real-time on-chain liquidity for all watchlist tokens…"
+            )
             text, kb = await self._build_live_all_view()
             await self._safe_edit(query, text, kb)
             return
 
         if data == "menu:settings":
-            self._flow = None
+            self._flows.pop(uid, None)
             text, kb = await self._build_settings_view()
             await self._safe_edit(query, text, kb)
             return
 
         if data == "menu:health":
-            self._flow = None
+            self._flows.pop(uid, None)
             text, kb = await self._build_health_view()
             await self._safe_edit(query, text, kb)
             return
+
+        # Target Wallet creation & management callbacks
+        if data == "menu:add_wallet":
+            self._flows.pop(uid, None)
+            await self._safe_edit(
+                query,
+                "👛 <b>Add Target Wallet / Contract</b>\n\nStep 1/4: Select the blockchain network:",
+                self._chain_selector_keyboard("waddchain"),
+            )
+            return
+
+        if parts[0] == "waddchain" and len(parts) == 2:
+            chain_key = parts[1]
+            chain = self._settings.chains.get(chain_key)
+            if not chain:
+                return
+            self._flows[uid] = _AdminFlowState(mode="wadd_addr", chain=chain_key)
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Cancel", callback_data="menu:home")]]
+            )
+            await self._safe_edit(
+                query,
+                f"👛 <b>Add Target Wallet ({esc(chain.name)})</b>\n\n"
+                "Step 2/4: Send the <b>wallet or contract address</b> (and optional label) in chat:\n"
+                "• <code>0x1234...abcd</code>\n"
+                "• <code>0x1234...abcd Treasury Wallet</code>",
+                kb,
+            )
+            return
+
+        if parts[0] == "wtok":
+            flow = self._flows.get(uid)
+            if not flow or flow.mode != "wadd_tokens":
+                await self._safe_edit(
+                    query, "Session expired. Please start again.", self._main_menu_keyboard(is_owner=owner)
+                )
+                return
+            if data == "wtok:all":
+                flow.selected_asset_keys = ["ALL"]
+                text, kb = self._build_wallet_token_picker(flow)
+                await self._safe_edit(query, text, kb)
+                return
+            if len(parts) == 3 and parts[1] == "tog":
+                idx = int(parts[2])
+                if 0 <= idx < len(flow.available_assets):
+                    key = flow.available_assets[idx].key
+                    cur = [k for k in flow.selected_asset_keys if k != "ALL"]
+                    if key in cur:
+                        cur.remove(key)
+                    else:
+                        cur.append(key)
+                    flow.selected_asset_keys = cur or ["ALL"]
+                text, kb = self._build_wallet_token_picker(flow)
+                await self._safe_edit(query, text, kb)
+                return
+            if data == "wtok:done":
+                flow.mode = "wadd_thresh"
+                kb = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("$100", callback_data="waddthresh:100"),
+                            InlineKeyboardButton("$500", callback_data="waddthresh:500"),
+                        ],
+                        [
+                            InlineKeyboardButton("$1,000", callback_data="waddthresh:1000"),
+                            InlineKeyboardButton("$2,000", callback_data="waddthresh:2000"),
+                        ],
+                        [InlineKeyboardButton("❌ Cancel", callback_data="menu:home")],
+                    ]
+                )
+                await self._safe_edit(
+                    query,
+                    "👛 <b>Add Target Wallet — Step 4/4</b>\n\n"
+                    "Select the <b>minimum USD inflow threshold</b> below, or type a custom USD amount in chat:",
+                    kb,
+                )
+                return
+
+        if parts[0] == "waddthresh" and len(parts) == 2:
+            flow = self._flows.get(uid)
+            if not flow or flow.mode != "wadd_thresh":
+                await self._safe_edit(
+                    query, "Session expired. Please start again.", self._main_menu_keyboard(is_owner=owner)
+                )
+                return
+            await self._finalize_add_wallet(uid, query.message, float(parts[1]), edit_msg=query)
+            return
+
+        if parts[0] == "menu" and len(parts) >= 2 and parts[1] == "wallets":
+            self._flows.pop(uid, None)
+            page = int(parts[2]) if len(parts) >= 3 else 0
+            text, kb = await self._build_wallet_list_view(page)
+            await self._safe_edit(query, text, kb)
+            return
+
+        if parts[0] == "wal" and len(parts) >= 3:
+            w_action = parts[1]
+            wallet_id = int(parts[2])
+            page = int(parts[3]) if len(parts) >= 4 else 0
+
+            if w_action == "view":
+                self._flows.pop(uid, None)
+                text, kb = await self._build_wallet_detail_view(wallet_id, page)
+                await self._safe_edit(query, text, kb)
+                return
+
+            if w_action == "toggle":
+                w = await self._db.get_watched_wallet_by_id(wallet_id)
+                if w:
+                    await self._db.update_watched_wallet(wallet_id, is_active=not w.is_active)
+                    self._monitor.notify_watchlist_changed(w.chain)
+                text, kb = await self._build_wallet_detail_view(wallet_id, page)
+                await self._safe_edit(query, text, kb)
+                return
+
+            if w_action == "thresh":
+                w = await self._db.get_watched_wallet_by_id(wallet_id)
+                if not w:
+                    return
+                self._flows[uid] = _AdminFlowState(mode="wedit_thresh", wallet_id=wallet_id)
+                kb = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("$100", callback_data=f"wal:setthresh:{wallet_id}:100:{page}"),
+                            InlineKeyboardButton("$500", callback_data=f"wal:setthresh:{wallet_id}:500:{page}"),
+                        ],
+                        [
+                            InlineKeyboardButton("$1,000", callback_data=f"wal:setthresh:{wallet_id}:1000:{page}"),
+                            InlineKeyboardButton("$2,000", callback_data=f"wal:setthresh:{wallet_id}:2000:{page}"),
+                        ],
+                        [InlineKeyboardButton("⬅️ Back", callback_data=f"wal:view:{wallet_id}:{page}")],
+                    ]
+                )
+                await self._safe_edit(
+                    query,
+                    f"💵 <b>Edit Inflow USD Threshold</b>\n\n"
+                    f"Current: <b>{fmt_usd(w.min_usd_threshold)}</b>\n"
+                    "Choose a preset or type a custom USD amount in chat:",
+                    kb,
+                )
+                return
+
+            if w_action == "setthresh" and len(parts) >= 5:
+                self._flows.pop(uid, None)
+                await self._db.update_watched_wallet(wallet_id, min_usd_threshold=float(parts[3]))
+                text, kb = await self._build_wallet_detail_view(wallet_id, int(parts[4]))
+                await self._safe_edit(query, text, kb)
+                return
+
+            if w_action == "prio":
+                w = await self._db.get_watched_wallet_by_id(wallet_id)
+                if not w:
+                    return
+                self._flows[uid] = _AdminFlowState(mode="wedit_prio", wallet_id=wallet_id)
+                tog_label = "🔕 Disable for Wallet" if w.priority_outgoing_enabled else "🚨 Enable for Wallet"
+                kb = InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton(tog_label, callback_data=f"wal:priotog:{wallet_id}:{page}")],
+                        [
+                            InlineKeyboardButton("$100", callback_data=f"wal:setprio:{wallet_id}:100:{page}"),
+                            InlineKeyboardButton("$500", callback_data=f"wal:setprio:{wallet_id}:500:{page}"),
+                        ],
+                        [
+                            InlineKeyboardButton("$1,000", callback_data=f"wal:setprio:{wallet_id}:1000:{page}"),
+                            InlineKeyboardButton("$2,000", callback_data=f"wal:setprio:{wallet_id}:2000:{page}"),
+                        ],
+                        [InlineKeyboardButton("🔄 Use Global Default", callback_data=f"wal:setprio:{wallet_id}:global:{page}")],
+                        [InlineKeyboardButton("⬅️ Back", callback_data=f"wal:view:{wallet_id}:{page}")],
+                    ]
+                )
+                cur_str = (
+                    fmt_usd(w.priority_outgoing_threshold)
+                    if w.priority_outgoing_threshold is not None
+                    else "Global Default"
+                )
+                await self._safe_edit(
+                    query,
+                    f"🚨 <b>Priority Outgoing Settings (Wallet)</b>\n\n"
+                    f"Status: {'🟢 ON' if w.priority_outgoing_enabled else '🔴 OFF'}\n"
+                    f"Threshold: <b>{esc(cur_str)}</b>\n\n"
+                    "Choose a preset or type a custom USD amount in chat:",
+                    kb,
+                )
+                return
+
+            if w_action == "priotog":
+                w = await self._db.get_watched_wallet_by_id(wallet_id)
+                if w:
+                    await self._db.update_watched_wallet(
+                        wallet_id, priority_outgoing_enabled=not w.priority_outgoing_enabled
+                    )
+                self._flows.pop(uid, None)
+                text, kb = await self._build_wallet_detail_view(wallet_id, page)
+                await self._safe_edit(query, text, kb)
+                return
+
+            if w_action == "setprio" and len(parts) >= 5:
+                self._flows.pop(uid, None)
+                val_raw = parts[3]
+                new_prio = None if val_raw == "global" else float(val_raw)
+                await self._db.update_watched_wallet(wallet_id, priority_outgoing_threshold=new_prio)
+                text, kb = await self._build_wallet_detail_view(wallet_id, int(parts[4]))
+                await self._safe_edit(query, text, kb)
+                return
+
+            if w_action == "tx" and len(parts) >= 4:
+                hours = int(parts[3])
+                page = int(parts[4]) if len(parts) >= 5 else 0
+                w = await self._db.get_watched_wallet_by_id(wallet_id)
+                if not w:
+                    return
+                await self._safe_edit(
+                    query,
+                    f"⏳ Querying last <b>{hours} hours</b> of Incoming & Outgoing transfers for "
+                    f"<code>{esc(short_addr(w.wallet_address))}</code>…",
+                )
+                report = await self._monitor.fetch_wallet_window_report(
+                    w.chain,
+                    w.wallet_address,
+                    hours=hours,
+                    target_tokens=w.target_tokens,
+                    wallet_label=w.label,
+                )
+                report_html = format_wallet_window_report_html(report)
+                kb = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                f"{'• ' if hours == 24 else ''}24h",
+                                callback_data=f"wal:tx:{wallet_id}:24:{page}",
+                            ),
+                            InlineKeyboardButton(
+                                f"{'• ' if hours == 48 else ''}48h",
+                                callback_data=f"wal:tx:{wallet_id}:48:{page}",
+                            ),
+                            InlineKeyboardButton(
+                                f"{'• ' if hours == 72 else ''}72h",
+                                callback_data=f"wal:tx:{wallet_id}:72:{page}",
+                            ),
+                        ],
+                        [
+                            InlineKeyboardButton("🔄 Refresh", callback_data=f"wal:tx:{wallet_id}:{hours}:{page}"),
+                            InlineKeyboardButton("⬅️ Wallet Details", callback_data=f"wal:view:{wallet_id}:{page}"),
+                        ],
+                    ]
+                )
+                await self._safe_edit(query, report_html, kb)
+                return
+
+            if w_action == "delask":
+                w = await self._db.get_watched_wallet_by_id(wallet_id)
+                if not w:
+                    return
+                kb = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "✅ Yes, Remove", callback_data=f"wal:delconfirm:{wallet_id}:{page}"
+                            ),
+                            InlineKeyboardButton("❌ Cancel", callback_data=f"wal:view:{wallet_id}:{page}"),
+                        ]
+                    ]
+                )
+                await self._safe_edit(
+                    query,
+                    f"🗑️ Remove target wallet <code>{esc(short_addr(w.wallet_address))}</code> ({esc(w.chain.upper())})?",
+                    kb,
+                )
+                return
+
+            if w_action == "delconfirm":
+                w = await self._db.get_watched_wallet_by_id(wallet_id)
+                if w:
+                    await self._db.delete_watched_wallet(wallet_id)
+                    self._monitor.notify_watchlist_changed(w.chain)
+                text, kb = await self._build_wallet_list_view(page)
+                await self._safe_edit(query, text, kb)
+                return
 
         # Token management actions
         if parts[0] == "tok" and len(parts) >= 3:
@@ -800,7 +1929,7 @@ class TelegramAdminBot:
                 tok = await self._db.get_watched_token_by_id(token_id)
                 if not tok:
                     return
-                self._flow = _AdminFlowState(mode="edit_threshold", token_id=token_id)
+                self._flows[uid] = _AdminFlowState(mode="edit_threshold", token_id=token_id)
                 kb = InlineKeyboardMarkup(
                     [
                         [
@@ -827,7 +1956,7 @@ class TelegramAdminBot:
             if action == "setthresh" and len(parts) >= 5:
                 new_val = float(parts[3])
                 page = int(parts[4])
-                self._flow = None
+                self._flows.pop(uid, None)
                 await self._db.update_watched_token(token_id, min_usd_threshold=new_val)
                 text, kb = await self._build_token_detail_view(token_id, page)
                 await self._safe_edit(query, text, kb)
@@ -865,7 +1994,9 @@ class TelegramAdminBot:
                 if not tok:
                     return
                 await self._safe_edit(query, f"🔄 Scanning DEX factories on {esc(tok.chain.upper())}…")
-                pairs = await self._monitor.discover_pairs_for_token(tok.chain, tok.token_address)
+                pairs = await self._monitor.discover_pairs_for_token(
+                    tok.chain, tok.token_address, force_refresh=True
+                )
                 if pairs:
                     best = pairs[0]
                     await self._db.update_watched_token(
@@ -910,12 +2041,12 @@ class TelegramAdminBot:
         if parts[0] == "set" and len(parts) == 2:
             setting_action = parts[1]
             if setting_action == "alert_chat":
-                self._flow = _AdminFlowState(mode="set_alert_chat")
+                self._flows[uid] = _AdminFlowState(mode="set_alert_chat")
                 kb = InlineKeyboardMarkup(
                     [
                         [
                             InlineKeyboardButton(
-                                "📩 Use My Admin DM", callback_data="set:alert_chat_self"
+                                "📩 Use My DM", callback_data="set:alert_chat_self"
                             )
                         ],
                         [InlineKeyboardButton("❌ Cancel", callback_data="menu:settings")],
@@ -923,22 +2054,22 @@ class TelegramAdminBot:
                 )
                 await self._safe_edit(
                     query,
-                    "📢 <b>Update Alert Destination Chat ID</b>\n\n"
+                    "📢 <b>Update Primary Alert Chat ID</b>\n\n"
                     "Send the numeric Telegram Chat ID (e.g. <code>-1001234567890</code> for a channel/group) "
-                    "or tap <b>Use My Admin DM</b>:",
+                    "or tap <b>Use My DM</b>:",
                     kb,
                 )
                 return
 
             if setting_action == "alert_chat_self":
-                self._flow = None
-                await self._db.update_bot_config(alert_chat_id=self._settings.admin_id)
+                self._flows.pop(uid, None)
+                await self._db.update_bot_config(alert_chat_id=uid)
                 text, kb = await self._build_settings_view()
                 await self._safe_edit(query, text, kb)
                 return
 
             if setting_action == "default_min":
-                self._flow = _AdminFlowState(mode="set_default_min")
+                self._flows[uid] = _AdminFlowState(mode="set_default_min")
                 kb = InlineKeyboardMarkup(
                     [[InlineKeyboardButton("❌ Cancel", callback_data="menu:settings")]]
                 )
@@ -946,6 +2077,37 @@ class TelegramAdminBot:
                     query,
                     "💵 <b>Update Global Default Min USD</b>\n\n"
                     "Enter the new default minimum USD liquidity threshold (e.g. <code>1000</code>):",
+                    kb,
+                )
+                return
+
+            if setting_action == "prio_toggle":
+                cfg = await self._db.get_bot_config()
+                cur = cfg.priority_outgoing_enabled if cfg else self._settings.priority_outgoing_enabled
+                await self._db.update_bot_config(priority_outgoing_enabled=not cur)
+                text, kb = await self._build_settings_view()
+                await self._safe_edit(query, text, kb)
+                return
+
+            if setting_action == "prio_min":
+                self._flows[uid] = _AdminFlowState(mode="set_prio_min")
+                kb = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("$100", callback_data="set:priomin_val:100"),
+                            InlineKeyboardButton("$500", callback_data="set:priomin_val:500"),
+                        ],
+                        [
+                            InlineKeyboardButton("$1,000", callback_data="set:priomin_val:1000"),
+                            InlineKeyboardButton("$2,000", callback_data="set:priomin_val:2000"),
+                        ],
+                        [InlineKeyboardButton("❌ Cancel", callback_data="menu:settings")],
+                    ]
+                )
+                await self._safe_edit(
+                    query,
+                    "⚡ <b>Update Priority Outgoing Min USD</b>\n\n"
+                    "Select a preset or type a custom USD amount in chat:",
                     kb,
                 )
                 return
@@ -969,30 +2131,84 @@ class TelegramAdminBot:
                 await self._safe_edit(query, f"{text}\n\n{status_note}", kb)
                 return
 
-    # -------------------------------------------------------------------------
-    # Free-Text Input Handler for Active Admin Flows
-    # -------------------------------------------------------------------------
-    async def _on_text(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
-        if await self._deny_if_not_admin(update):
+        if parts[0] == "set" and len(parts) == 3 and parts[1] == "priomin_val":
+            self._flows.pop(uid, None)
+            await self._db.update_bot_config(priority_outgoing_min_usd=float(parts[2]))
+            text, kb = await self._build_settings_view()
+            await self._safe_edit(query, text, kb)
             return
 
-        if self._flow is None:
+    # -------------------------------------------------------------------------
+    # Free-Text Input Handler for Active Admin/Owner Flows
+    # -------------------------------------------------------------------------
+    async def _on_text(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        user = update.effective_user
+        if user is None:
+            return
+        uid = int(user.id)
+        flow = self._flows.get(uid)
+        if flow is None:
+            return
+
+        # Re-verify permissions before executing any text flow
+        if flow.mode == "add_admin":
+            if await self._deny_if_not_owner(update):
+                self._flows.pop(uid, None)
+                return
+        elif await self._deny_if_not_admin(update):
+            self._flows.pop(uid, None)
             return
 
         text = (update.effective_message.text or "").strip()
 
-        if self._flow.mode == "add_addr":
+        if flow.mode == "add_admin":
+            tokens_in = text.split(maxsplit=1)
+            try:
+                new_admin_id = int(tokens_in[0])
+                if new_admin_id <= 0:
+                    raise ValueError("non-positive")
+            except (ValueError, IndexError):
+                await update.effective_message.reply_text(
+                    "❌ Please enter a valid positive numeric Telegram User ID "
+                    "(e.g. <code>123456789</code> or <code>123456789 Alice</code>).",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            if self.is_owner(new_admin_id):
+                self._flows.pop(uid, None)
+                view_text, kb = await self._build_admin_management_view()
+                await update.effective_message.reply_text(
+                    text=f"ℹ️ User <code>{new_admin_id}</code> is already the Bot Owner.\n\n{view_text}",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+                return
+
+            label = tokens_in[1].strip() if len(tokens_in) > 1 else None
+            await self._db.add_bot_admin(user_id=new_admin_id, added_by=uid, label=label)
+            await self.refresh_admin_cache()
+            self._flows.pop(uid, None)
+            view_text, kb = await self._build_admin_management_view()
+            await update.effective_message.reply_text(
+                text=f"✅ Added Admin <code>{new_admin_id}</code>!\n\n{view_text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+
+        if flow.mode == "add_addr":
             if not is_valid_evm_address(text):
                 await update.effective_message.reply_text(
                     "❌ Invalid EVM address. Please send a valid 42-character hex address starting with <code>0x</code>.",
                     parse_mode=ParseMode.HTML,
                 )
                 return
-            assert self._flow.chain is not None
-            await self._start_add_threshold_step(update.effective_message, self._flow.chain, text)
+            assert flow.chain is not None
+            await self._start_add_threshold_step(uid, update.effective_message, flow.chain, text)
             return
 
-        if self._flow.mode == "add_threshold":
+        if flow.mode == "add_threshold":
             try:
                 val = float(text.replace("$", "").replace(",", "").strip())
                 if val < 0:
@@ -1003,18 +2219,18 @@ class TelegramAdminBot:
                     parse_mode=ParseMode.HTML,
                 )
                 return
-            await self._finalize_add_token(update.effective_message, val)
+            await self._finalize_add_token(uid, update.effective_message, val)
             return
 
-        if self._flow.mode == "quick_addr":
+        if flow.mode == "quick_addr":
             if not is_valid_evm_address(text):
                 await update.effective_message.reply_text(
                     "❌ Invalid EVM address. Please send a valid <code>0x...</code> address.",
                     parse_mode=ParseMode.HTML,
                 )
                 return
-            chain_key = self._flow.chain or "bsc"
-            self._flow = None
+            chain_key = flow.chain or "bsc"
+            self._flows.pop(uid, None)
             status_msg = await update.effective_message.reply_text(
                 "⏳ Querying on-chain token metadata and DEX liquidity…"
             )
@@ -1022,7 +2238,7 @@ class TelegramAdminBot:
             chain = self._settings.chains[chain_key]
             report = format_single_liquidity_html(snap, chain.explorer_url, chain.dexscreener_chain)
             norm = normalize_address(text)
-            self._last_quick_check = (chain_key, norm)
+            self._last_quick_checks[uid] = (chain_key, norm)
             kb = InlineKeyboardMarkup(
                 [
                     [
@@ -1045,7 +2261,7 @@ class TelegramAdminBot:
             )
             return
 
-        if self._flow.mode == "edit_threshold" and self._flow.token_id is not None:
+        if flow.mode == "edit_threshold" and flow.token_id is not None:
             try:
                 val = float(text.replace("$", "").replace(",", "").strip())
                 if val < 0:
@@ -1056,8 +2272,8 @@ class TelegramAdminBot:
                     parse_mode=ParseMode.HTML,
                 )
                 return
-            token_id = self._flow.token_id
-            self._flow = None
+            token_id = flow.token_id
+            self._flows.pop(uid, None)
             await self._db.update_watched_token(token_id, min_usd_threshold=val)
             detail_text, kb = await self._build_token_detail_view(token_id, 0)
             await update.effective_message.reply_text(
@@ -1067,7 +2283,7 @@ class TelegramAdminBot:
             )
             return
 
-        if self._flow.mode == "set_alert_chat":
+        if flow.mode == "set_alert_chat":
             try:
                 chat_id = int(text)
             except ValueError:
@@ -1076,7 +2292,7 @@ class TelegramAdminBot:
                     parse_mode=ParseMode.HTML,
                 )
                 return
-            self._flow = None
+            self._flows.pop(uid, None)
             await self._db.update_bot_config(alert_chat_id=chat_id)
             settings_text, kb = await self._build_settings_view()
             await update.effective_message.reply_text(
@@ -1086,7 +2302,7 @@ class TelegramAdminBot:
             )
             return
 
-        if self._flow.mode == "set_default_min":
+        if flow.mode == "set_default_min":
             try:
                 val = float(text.replace("$", "").replace(",", "").strip())
                 if val < 0:
@@ -1097,7 +2313,7 @@ class TelegramAdminBot:
                     parse_mode=ParseMode.HTML,
                 )
                 return
-            self._flow = None
+            self._flows.pop(uid, None)
             await self._db.update_bot_config(default_min_usd=val)
             settings_text, kb = await self._build_settings_view()
             await update.effective_message.reply_text(
@@ -1107,8 +2323,114 @@ class TelegramAdminBot:
             )
             return
 
+        if flow.mode == "set_prio_min":
+            try:
+                val = float(text.replace("$", "").replace(",", "").strip())
+                if val < 0:
+                    raise ValueError("negative")
+            except ValueError:
+                await update.effective_message.reply_text(
+                    "❌ Please enter a valid non-negative USD value.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            self._flows.pop(uid, None)
+            await self._db.update_bot_config(priority_outgoing_min_usd=val)
+            settings_text, kb = await self._build_settings_view()
+            await update.effective_message.reply_text(
+                text=f"✅ Priority Outgoing Min USD updated!\n\n{settings_text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+
+        if flow.mode == "wadd_addr":
+            tokens_in = text.split(maxsplit=1)
+            raw_addr = tokens_in[0]
+            if not is_valid_evm_address(raw_addr):
+                await update.effective_message.reply_text(
+                    "❌ Invalid EVM address. Send a valid <code>0x...</code> address (with optional label).",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            assert flow.chain is not None
+            norm_addr = normalize_address(raw_addr)
+            label = tokens_in[1].strip()[:60] if len(tokens_in) > 1 else None
+            assets_map = await self._monitor.resolve_chain_assets(flow.chain)
+            flow.mode = "wadd_tokens"
+            flow.wallet_address = norm_addr
+            flow.wallet_label = label
+            flow.available_assets = list(assets_map.values())
+            flow.selected_asset_keys = ["ALL"]
+            picker_text, kb = self._build_wallet_token_picker(flow)
+            await update.effective_message.reply_text(
+                text=picker_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+
+        if flow.mode == "wadd_thresh":
+            try:
+                val = float(text.replace("$", "").replace(",", "").strip())
+                if val < 0:
+                    raise ValueError("negative")
+            except ValueError:
+                await update.effective_message.reply_text(
+                    "❌ Please enter a valid non-negative USD number (e.g. <code>500</code>).",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            await self._finalize_add_wallet(uid, update.effective_message, val)
+            return
+
+        if flow.mode == "wedit_thresh" and flow.wallet_id is not None:
+            try:
+                val = float(text.replace("$", "").replace(",", "").strip())
+                if val < 0:
+                    raise ValueError("negative")
+            except ValueError:
+                await update.effective_message.reply_text(
+                    "❌ Please enter a valid non-negative USD number.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            wid = flow.wallet_id
+            self._flows.pop(uid, None)
+            await self._db.update_watched_wallet(wid, min_usd_threshold=val)
+            detail_text, kb = await self._build_wallet_detail_view(wid, 0)
+            await update.effective_message.reply_text(
+                text=f"✅ Target wallet threshold updated!\n\n{detail_text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+
+        if flow.mode == "wedit_prio" and flow.wallet_id is not None:
+            try:
+                val = float(text.replace("$", "").replace(",", "").strip())
+                if val < 0:
+                    raise ValueError("negative")
+            except ValueError:
+                await update.effective_message.reply_text(
+                    "❌ Please enter a valid non-negative USD number.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            wid = flow.wallet_id
+            self._flows.pop(uid, None)
+            await self._db.update_watched_wallet(wid, priority_outgoing_threshold=val)
+            detail_text, kb = await self._build_wallet_detail_view(wid, 0)
+            await update.effective_message.reply_text(
+                text=f"✅ Wallet Priority Outgoing threshold updated!\n\n{detail_text}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+
     async def _start_add_threshold_step(
         self,
+        uid: int,
         message: Any,
         chain_key: str,
         raw_address: str,
@@ -1135,7 +2457,7 @@ class TelegramAdminBot:
         cfg = await self._db.get_bot_config()
         default_min = cfg.default_min_usd if cfg else self._settings.default_min_usd
 
-        self._flow = _AdminFlowState(
+        self._flows[uid] = _AdminFlowState(
             mode="add_threshold",
             chain=chain_key,
             token_address=norm_addr,
@@ -1191,16 +2513,22 @@ class TelegramAdminBot:
             await status_msg.edit_text(text=prompt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
     async def _finalize_add_token(
-        self, message: Any, min_usd_threshold: float, *, edit_msg: Optional[Any] = None
+        self,
+        uid: int,
+        message: Any,
+        min_usd_threshold: float,
+        *,
+        edit_msg: Optional[Any] = None,
     ) -> None:
-        assert self._flow is not None
-        assert self._flow.chain is not None
-        assert self._flow.token_address is not None
-        assert self._flow.metadata is not None
+        flow = self._flows.get(uid)
+        assert flow is not None
+        assert flow.chain is not None
+        assert flow.token_address is not None
+        assert flow.metadata is not None
 
-        chain_key = self._flow.chain
-        meta = self._flow.metadata
-        best_pair = self._flow.discovered_pairs[0] if self._flow.discovered_pairs else None
+        chain_key = flow.chain
+        meta = flow.metadata
+        best_pair = flow.discovered_pairs[0] if flow.discovered_pairs else None
 
         try:
             latest_block = await self._monitor.get_latest_block(chain_key)
@@ -1209,7 +2537,7 @@ class TelegramAdminBot:
 
         token = WatchedToken(
             chain=chain_key,
-            token_address=self._flow.token_address,
+            token_address=flow.token_address,
             symbol=meta.symbol,
             name=meta.name,
             decimals=meta.decimals,
@@ -1220,7 +2548,7 @@ class TelegramAdminBot:
             last_checked_block=latest_block,
         )
         saved = await self._db.upsert_watched_token(token)
-        self._flow = None
+        self._flows.pop(uid, None)
         self._monitor.notify_watchlist_changed(chain_key)
 
         chain = self._settings.chains[chain_key]
@@ -1237,6 +2565,67 @@ class TelegramAdminBot:
                 [
                     InlineKeyboardButton("📋 Manage Watchlist", callback_data="menu:watchlist:0"),
                     InlineKeyboardButton("📊 Live Liquidity", callback_data="menu:live_all"),
+                ],
+                [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")],
+            ]
+        )
+        if edit_msg is not None:
+            await self._safe_edit(edit_msg, confirmation, kb)
+        else:
+            await message.reply_text(text=confirmation, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+    async def _finalize_add_wallet(
+        self,
+        uid: int,
+        message: Any,
+        min_usd_threshold: float,
+        *,
+        edit_msg: Optional[Any] = None,
+    ) -> None:
+        flow = self._flows.get(uid)
+        assert flow is not None
+        assert flow.chain is not None
+        assert flow.wallet_address is not None
+
+        chain_key = flow.chain
+        try:
+            latest_block = await self._monitor.get_latest_block(chain_key)
+        except Exception:
+            latest_block = 0
+
+        targets = list(flow.selected_asset_keys) if flow.selected_asset_keys else ["ALL"]
+        wallet = WatchedWallet(
+            chain=chain_key,
+            wallet_address=flow.wallet_address,
+            label=flow.wallet_label,
+            target_tokens=targets,
+            min_usd_threshold=min_usd_threshold,
+            priority_outgoing_enabled=True,
+            priority_outgoing_threshold=None,
+            is_active=True,
+            last_checked_block=latest_block,
+        )
+        saved = await self._db.upsert_watched_wallet(wallet)
+        self._flows.pop(uid, None)
+        self._monitor.notify_watchlist_changed(chain_key)
+
+        chain = self._settings.chains[chain_key]
+        targets_str = self._format_wallet_targets_label(chain_key, saved.target_tokens)
+        label_part = f" ({esc(saved.label)})" if saved.label else ""
+        confirmation = (
+            f"✅ <b>Target Wallet Added!</b>\n\n"
+            f"🎯 <b>Wallet{label_part}:</b> <code>{esc(saved.wallet_address)}</code>\n"
+            f"⛓️ <b>Chain:</b> {esc(chain.name)}\n"
+            f"🪙 <b>Target Tokens:</b> {esc(targets_str)}\n"
+            f"📥 <b>Inflow Threshold:</b> <b>{fmt_usd(saved.min_usd_threshold)}</b>\n"
+            f"🚨 <b>Priority Outgoing:</b> Enabled (Global Default)\n"
+            f"🧱 <b>Monitoring From Block:</b> <code>{saved.last_checked_block:,}</code>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🕒 24h Activity", callback_data=f"wal:tx:{saved.id}:24:0"),
+                    InlineKeyboardButton("🎯 Target Wallets", callback_data="menu:wallets:0"),
                 ],
                 [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")],
             ]

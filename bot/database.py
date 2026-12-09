@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import ssl
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from bot.models import BotConfig, ProcessedEvent, WatchedToken, WorkerHeartbeat, utc_now
+from bot.models import (
+    BotAdmin,
+    BotConfig,
+    BotUser,
+    ProcessedEvent,
+    WalletEvent,
+    WatchedToken,
+    WatchedWallet,
+    WorkerHeartbeat,
+    utc_now,
+)
 
 try:
     import asyncpg
@@ -30,6 +41,19 @@ _ALLOWED_WATCHED_TOKEN_UPDATE_FIELDS = frozenset(
         "pair_address",
         "dex_name",
         "min_usd_threshold",
+        "is_active",
+        "last_checked_block",
+    }
+)
+
+# Strict column whitelist for dynamic updates on `watched_wallets`
+_ALLOWED_WATCHED_WALLET_UPDATE_FIELDS = frozenset(
+    {
+        "label",
+        "target_tokens",
+        "min_usd_threshold",
+        "priority_outgoing_enabled",
+        "priority_outgoing_threshold",
         "is_active",
         "last_checked_block",
     }
@@ -124,6 +148,33 @@ def _record_to_heartbeat(row: Any) -> WorkerHeartbeat:
         restart_count=int(data.get("restart_count", 0)),
         last_error=data.get("last_error"),
     )
+
+
+def _record_to_bot_admin(row: Any) -> BotAdmin:
+    data = dict(row)
+    data["created_at"] = _to_iso_str(data.get("created_at"))
+    return BotAdmin.from_dict(data)
+
+
+def _record_to_bot_user(row: Any) -> BotUser:
+    data = dict(row)
+    data["created_at"] = _to_iso_str(data.get("created_at"))
+    data["updated_at"] = _to_iso_str(data.get("updated_at"))
+    return BotUser.from_dict(data)
+
+
+def _record_to_watched_wallet(row: Any) -> WatchedWallet:
+    data = dict(row)
+    data["created_at"] = _to_iso_str(data.get("created_at"))
+    data["updated_at"] = _to_iso_str(data.get("updated_at"))
+    return WatchedWallet.from_dict(data)
+
+
+def _record_to_wallet_event(row: Any) -> WalletEvent:
+    data = dict(row)
+    data["block_timestamp"] = _to_iso_str(data.get("block_timestamp")) or utc_now().isoformat()
+    data["created_at"] = _to_iso_str(data.get("created_at"))
+    return WalletEvent.from_dict(data)
 
 
 def _parse_iso_datetime(value: str) -> datetime:
@@ -313,6 +364,8 @@ class PostgresDatabase:
         admin_id: int,
         default_alert_chat_id: int,
         default_min_usd: float,
+        priority_outgoing_enabled: bool = True,
+        priority_outgoing_min_usd: float = 500.0,
     ) -> BotConfig:
         """Load singleton bot_config (id=1) or create it on first boot."""
         existing = await self.get_bot_config()
@@ -320,14 +373,25 @@ class PostgresDatabase:
             return existing
 
         sql = """
-            INSERT INTO public.bot_config (id, admin_id, alert_chat_id, default_min_usd, updated_at)
-            VALUES (1, $1, $2, $3, NOW())
+            INSERT INTO public.bot_config (
+                id, admin_id, alert_chat_id, default_min_usd,
+                priority_outgoing_enabled, priority_outgoing_min_usd, updated_at
+            )
+            VALUES (1, $1, $2, $3, $4, $5, NOW())
             ON CONFLICT (id) DO NOTHING
-            RETURNING id, admin_id, alert_chat_id, default_min_usd, updated_at
+            RETURNING id, admin_id, alert_chat_id, default_min_usd,
+                      priority_outgoing_enabled, priority_outgoing_min_usd, updated_at
         """
         row = await self._run_with_retry(
             "ensure_bot_config",
-            lambda c: c.fetchrow(sql, int(admin_id), int(default_alert_chat_id), float(default_min_usd)),
+            lambda c: c.fetchrow(
+                sql,
+                int(admin_id),
+                int(default_alert_chat_id),
+                float(default_min_usd),
+                bool(priority_outgoing_enabled),
+                float(priority_outgoing_min_usd),
+            ),
         )
         if row is not None:
             return _record_to_bot_config(row)
@@ -339,7 +403,8 @@ class PostgresDatabase:
 
     async def get_bot_config(self) -> Optional[BotConfig]:
         sql = """
-            SELECT id, admin_id, alert_chat_id, default_min_usd, updated_at
+            SELECT id, admin_id, alert_chat_id, default_min_usd,
+                   priority_outgoing_enabled, priority_outgoing_min_usd, updated_at
             FROM public.bot_config
             WHERE id = 1
         """
@@ -351,6 +416,8 @@ class PostgresDatabase:
         *,
         alert_chat_id: Optional[int] = None,
         default_min_usd: Optional[float] = None,
+        priority_outgoing_enabled: Optional[bool] = None,
+        priority_outgoing_min_usd: Optional[float] = None,
     ) -> BotConfig:
         sets: list[str] = ["updated_at = NOW()"]
         args: list[Any] = []
@@ -361,12 +428,19 @@ class PostgresDatabase:
         if default_min_usd is not None:
             args.append(float(default_min_usd))
             sets.append(f"default_min_usd = ${len(args)}")
+        if priority_outgoing_enabled is not None:
+            args.append(bool(priority_outgoing_enabled))
+            sets.append(f"priority_outgoing_enabled = ${len(args)}")
+        if priority_outgoing_min_usd is not None:
+            args.append(float(priority_outgoing_min_usd))
+            sets.append(f"priority_outgoing_min_usd = ${len(args)}")
 
         sql = f"""
             UPDATE public.bot_config
             SET {', '.join(sets)}
             WHERE id = 1
-            RETURNING id, admin_id, alert_chat_id, default_min_usd, updated_at
+            RETURNING id, admin_id, alert_chat_id, default_min_usd,
+                      priority_outgoing_enabled, priority_outgoing_min_usd, updated_at
         """
         row = await self._run_with_retry("update_bot_config", lambda c: c.fetchrow(sql, *args))
         if row is None:
@@ -635,6 +709,356 @@ class PostgresDatabase:
         rows = await self._run_with_retry("list_worker_heartbeats", lambda c: c.fetch(sql))
         return [_record_to_heartbeat(r) for r in (rows or [])]
 
+    # -------------------------------------------------------------------------
+    # bot_admins (Delegated Admins — Managed Exclusively by Owner)
+    # -------------------------------------------------------------------------
+    async def list_bot_admins(self) -> list[BotAdmin]:
+        sql = """
+            SELECT user_id, label, added_by, created_at
+            FROM public.bot_admins
+            ORDER BY created_at ASC, user_id ASC
+        """
+        rows = await self._run_with_retry("list_bot_admins", lambda c: c.fetch(sql))
+        return [_record_to_bot_admin(r) for r in (rows or [])]
+
+    async def is_delegated_admin(self, user_id: int) -> bool:
+        sql = "SELECT 1 FROM public.bot_admins WHERE user_id = $1 LIMIT 1"
+        val = await self._run_with_retry(
+            "is_delegated_admin", lambda c: c.fetchval(sql, int(user_id))
+        )
+        return val is not None
+
+    async def add_bot_admin(
+        self, user_id: int, added_by: int, label: Optional[str] = None
+    ) -> BotAdmin:
+        sql = """
+            INSERT INTO public.bot_admins (user_id, label, added_by, created_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                label = COALESCE(EXCLUDED.label, public.bot_admins.label),
+                added_by = EXCLUDED.added_by
+            RETURNING user_id, label, added_by, created_at
+        """
+        clean_label = label.strip()[:80] if label and label.strip() else None
+        row = await self._run_with_retry(
+            "add_bot_admin",
+            lambda c: c.fetchrow(sql, int(user_id), clean_label, int(added_by)),
+        )
+        return _record_to_bot_admin(row)
+
+    async def remove_bot_admin(self, user_id: int) -> bool:
+        sql = "DELETE FROM public.bot_admins WHERE user_id = $1 RETURNING user_id"
+        row = await self._run_with_retry(
+            "remove_bot_admin", lambda c: c.fetchrow(sql, int(user_id))
+        )
+        return row is not None
+
+    # -------------------------------------------------------------------------
+    # bot_users (Public Opt-In Inbox Subscribers)
+    # -------------------------------------------------------------------------
+    async def upsert_bot_user(
+        self,
+        chat_id: int,
+        *,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+        is_active: bool = True,
+    ) -> BotUser:
+        sql = """
+            INSERT INTO public.bot_users (
+                chat_id, username, first_name, is_active, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, NOW(), NOW())
+            ON CONFLICT (chat_id) DO UPDATE SET
+                username = EXCLUDED.username,
+                first_name = EXCLUDED.first_name,
+                is_active = EXCLUDED.is_active,
+                updated_at = NOW()
+            RETURNING chat_id, username, first_name, is_active, created_at, updated_at
+        """
+        row = await self._run_with_retry(
+            "upsert_bot_user",
+            lambda c: c.fetchrow(
+                sql,
+                int(chat_id),
+                username,
+                first_name,
+                bool(is_active),
+            ),
+        )
+        return _record_to_bot_user(row)
+
+    async def get_bot_user(self, chat_id: int) -> Optional[BotUser]:
+        sql = """
+            SELECT chat_id, username, first_name, is_active, created_at, updated_at
+            FROM public.bot_users
+            WHERE chat_id = $1
+        """
+        row = await self._run_with_retry("get_bot_user", lambda c: c.fetchrow(sql, int(chat_id)))
+        return _record_to_bot_user(row) if row is not None else None
+
+    async def set_bot_user_active(self, chat_id: int, is_active: bool) -> bool:
+        sql = """
+            UPDATE public.bot_users
+            SET is_active = $1, updated_at = NOW()
+            WHERE chat_id = $2
+            RETURNING chat_id
+        """
+        row = await self._run_with_retry(
+            "set_bot_user_active", lambda c: c.fetchrow(sql, bool(is_active), int(chat_id))
+        )
+        return row is not None
+
+    async def list_active_bot_users(self) -> list[BotUser]:
+        sql = """
+            SELECT chat_id, username, first_name, is_active, created_at, updated_at
+            FROM public.bot_users
+            WHERE is_active = TRUE
+            ORDER BY created_at ASC
+        """
+        rows = await self._run_with_retry("list_active_bot_users", lambda c: c.fetch(sql))
+        return [_record_to_bot_user(r) for r in (rows or [])]
+
+    async def count_bot_users(self) -> tuple[int, int]:
+        sql = """
+            SELECT
+                COUNT(*) FILTER (WHERE is_active = TRUE) AS active_count,
+                COUNT(*) AS total_count
+            FROM public.bot_users
+        """
+        row = await self._run_with_retry("count_bot_users", lambda c: c.fetchrow(sql))
+        if row is None:
+            return 0, 0
+        return int(row["active_count"] or 0), int(row["total_count"] or 0)
+
+    # -------------------------------------------------------------------------
+    # watched_wallets (Target Wallet / Contract Monitoring Rules)
+    # -------------------------------------------------------------------------
+    async def list_watched_wallets(
+        self,
+        *,
+        chain: Optional[str] = None,
+        active_only: bool = False,
+    ) -> list[WatchedWallet]:
+        clauses: list[str] = []
+        args: list[Any] = []
+
+        if chain:
+            args.append(chain.lower())
+            clauses.append(f"chain = ${len(args)}")
+        if active_only:
+            clauses.append("is_active = TRUE")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT id, chain, wallet_address, label, target_tokens,
+                   min_usd_threshold, priority_outgoing_enabled,
+                   priority_outgoing_threshold, is_active,
+                   last_checked_block, created_at, updated_at
+            FROM public.watched_wallets
+            {where_sql}
+            ORDER BY id ASC
+        """
+        rows = await self._run_with_retry("list_watched_wallets", lambda c: c.fetch(sql, *args))
+        return [_record_to_watched_wallet(r) for r in (rows or [])]
+
+    async def get_watched_wallet_by_id(self, wallet_id: int) -> Optional[WatchedWallet]:
+        sql = """
+            SELECT id, chain, wallet_address, label, target_tokens,
+                   min_usd_threshold, priority_outgoing_enabled,
+                   priority_outgoing_threshold, is_active,
+                   last_checked_block, created_at, updated_at
+            FROM public.watched_wallets
+            WHERE id = $1
+        """
+        row = await self._run_with_retry(
+            "get_watched_wallet_by_id", lambda c: c.fetchrow(sql, int(wallet_id))
+        )
+        return _record_to_watched_wallet(row) if row is not None else None
+
+    async def get_watched_wallet(self, chain: str, wallet_address: str) -> Optional[WatchedWallet]:
+        sql = """
+            SELECT id, chain, wallet_address, label, target_tokens,
+                   min_usd_threshold, priority_outgoing_enabled,
+                   priority_outgoing_threshold, is_active,
+                   last_checked_block, created_at, updated_at
+            FROM public.watched_wallets
+            WHERE chain = $1 AND LOWER(wallet_address) = LOWER($2)
+            LIMIT 1
+        """
+        row = await self._run_with_retry(
+            "get_watched_wallet", lambda c: c.fetchrow(sql, chain.lower(), wallet_address)
+        )
+        return _record_to_watched_wallet(row) if row is not None else None
+
+    async def upsert_watched_wallet(self, wallet: WatchedWallet) -> WatchedWallet:
+        sql = """
+            INSERT INTO public.watched_wallets (
+                chain, wallet_address, label, target_tokens,
+                min_usd_threshold, priority_outgoing_enabled,
+                priority_outgoing_threshold, is_active,
+                last_checked_block, updated_at
+            )
+            VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, NOW())
+            ON CONFLICT (chain, wallet_address) DO UPDATE SET
+                label = EXCLUDED.label,
+                target_tokens = EXCLUDED.target_tokens,
+                min_usd_threshold = EXCLUDED.min_usd_threshold,
+                priority_outgoing_enabled = EXCLUDED.priority_outgoing_enabled,
+                priority_outgoing_threshold = EXCLUDED.priority_outgoing_threshold,
+                is_active = EXCLUDED.is_active,
+                last_checked_block = EXCLUDED.last_checked_block,
+                updated_at = NOW()
+            RETURNING id, chain, wallet_address, label, target_tokens,
+                      min_usd_threshold, priority_outgoing_enabled,
+                      priority_outgoing_threshold, is_active,
+                      last_checked_block, created_at, updated_at
+        """
+        targets_json = json.dumps(wallet.target_tokens or ["ALL"])
+        row = await self._run_with_retry(
+            "upsert_watched_wallet",
+            lambda c: c.fetchrow(
+                sql,
+                wallet.chain.lower(),
+                wallet.wallet_address,
+                wallet.label,
+                targets_json,
+                float(wallet.min_usd_threshold),
+                bool(wallet.priority_outgoing_enabled),
+                float(wallet.priority_outgoing_threshold)
+                if wallet.priority_outgoing_threshold is not None
+                else None,
+                bool(wallet.is_active),
+                int(wallet.last_checked_block),
+            ),
+        )
+        return _record_to_watched_wallet(row)
+
+    async def update_watched_wallet(
+        self, wallet_id: int, **fields: Any
+    ) -> Optional[WatchedWallet]:
+        if not fields:
+            return await self.get_watched_wallet_by_id(wallet_id)
+
+        invalid = set(fields.keys()) - _ALLOWED_WATCHED_WALLET_UPDATE_FIELDS
+        if invalid:
+            raise ValueError(f"Unsupported watched_wallets update field(s): {sorted(invalid)}")
+
+        sets: list[str] = ["updated_at = NOW()"]
+        args: list[Any] = []
+        for col, val in fields.items():
+            if col == "target_tokens":
+                args.append(json.dumps(val or ["ALL"]))
+                sets.append(f"target_tokens = ${len(args)}::jsonb")
+            else:
+                args.append(val)
+                sets.append(f"{col} = ${len(args)}")
+
+        args.append(int(wallet_id))
+        id_placeholder = f"${len(args)}"
+        sql = f"""
+            UPDATE public.watched_wallets
+            SET {', '.join(sets)}
+            WHERE id = {id_placeholder}
+            RETURNING id, chain, wallet_address, label, target_tokens,
+                      min_usd_threshold, priority_outgoing_enabled,
+                      priority_outgoing_threshold, is_active,
+                      last_checked_block, created_at, updated_at
+        """
+        row = await self._run_with_retry("update_watched_wallet", lambda c: c.fetchrow(sql, *args))
+        return _record_to_watched_wallet(row) if row is not None else None
+
+    async def update_wallet_last_checked_block(
+        self, wallet_ids: list[int], block_number: int
+    ) -> None:
+        if not wallet_ids:
+            return
+        ids = [int(wid) for wid in wallet_ids]
+        sql = """
+            UPDATE public.watched_wallets
+            SET last_checked_block = $1, updated_at = NOW()
+            WHERE id = ANY($2::bigint[])
+        """
+        await self._run_with_retry(
+            "update_wallet_last_checked_block", lambda c: c.execute(sql, int(block_number), ids)
+        )
+
+    async def delete_watched_wallet(self, wallet_id: int) -> bool:
+        sql = "DELETE FROM public.watched_wallets WHERE id = $1 RETURNING id"
+        row = await self._run_with_retry(
+            "delete_watched_wallet", lambda c: c.fetchrow(sql, int(wallet_id))
+        )
+        return row is not None
+
+    # -------------------------------------------------------------------------
+    # wallet_events (Atomic Deduplication & 24h/48h/72h Indexed History)
+    # -------------------------------------------------------------------------
+    async def claim_wallet_event_if_new(self, event: WalletEvent) -> bool:
+        """Atomically insert a wallet event using UNIQUE(event_key). Returns True if newly claimed."""
+        sql = """
+            INSERT INTO public.wallet_events (
+                event_key, tx_hash, log_index, chain, wallet_address,
+                direction, counterparty, token_symbol, token_address,
+                amount, amount_usd, block_number, block_timestamp,
+                alert_sent, is_priority_outgoing
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            ON CONFLICT (event_key) DO NOTHING
+            RETURNING id
+        """
+        ts_dt = _parse_iso_datetime(event.block_timestamp)
+        row = await self._run_with_retry(
+            "claim_wallet_event_if_new",
+            lambda c: c.fetchrow(
+                sql,
+                event.event_key,
+                event.tx_hash.lower(),
+                int(event.log_index),
+                event.chain.lower(),
+                event.wallet_address,
+                event.direction.upper(),
+                event.counterparty,
+                event.token_symbol,
+                event.token_address,
+                float(event.amount),
+                float(event.amount_usd),
+                int(event.block_number),
+                ts_dt,
+                bool(event.alert_sent),
+                bool(event.is_priority_outgoing),
+            ),
+        )
+        return row is not None
+
+    async def mark_wallet_event_alert_sent(self, event_key: str, alert_sent: bool = True) -> None:
+        sql = "UPDATE public.wallet_events SET alert_sent = $1 WHERE event_key = $2"
+        await self._run_with_retry(
+            "mark_wallet_event_alert_sent",
+            lambda c: c.execute(sql, bool(alert_sent), event_key),
+        )
+
+    async def list_wallet_events_since(
+        self, chain: str, wallet_address: str, hours: int
+    ) -> list[WalletEvent]:
+        cutoff = utc_now() - timedelta(hours=max(1, int(hours)))
+        sql = """
+            SELECT id, event_key, tx_hash, log_index, chain, wallet_address,
+                   direction, counterparty, token_symbol, token_address,
+                   amount, amount_usd, block_number, block_timestamp,
+                   alert_sent, is_priority_outgoing, created_at
+            FROM public.wallet_events
+            WHERE chain = $1
+              AND LOWER(wallet_address) = LOWER($2)
+              AND block_timestamp >= $3
+            ORDER BY block_timestamp DESC, id DESC
+            LIMIT 500
+        """
+        rows = await self._run_with_retry(
+            "list_wallet_events_since",
+            lambda c: c.fetch(sql, chain.lower(), wallet_address, cutoff),
+        )
+        return [_record_to_wallet_event(r) for r in (rows or [])]
+
 
 # Backward-compatible alias
 SupabaseDatabase = PostgresDatabase
@@ -658,6 +1082,11 @@ class InMemoryDatabase:
         self._next_token_id = 1
         self._events: dict[tuple[str, int], ProcessedEvent] = {}
         self._heartbeats: dict[str, WorkerHeartbeat] = {}
+        self._admins: dict[int, BotAdmin] = {}
+        self._users: dict[int, BotUser] = {}
+        self._wallets: dict[int, WatchedWallet] = {}
+        self._next_wallet_id = 1
+        self._wallet_events: dict[str, WalletEvent] = {}
 
     async def connect(self) -> None:
         return None
@@ -669,7 +1098,12 @@ class InMemoryDatabase:
         return True
 
     async def ensure_bot_config(
-        self, admin_id: int, default_alert_chat_id: int, default_min_usd: float
+        self,
+        admin_id: int,
+        default_alert_chat_id: int,
+        default_min_usd: float,
+        priority_outgoing_enabled: bool = True,
+        priority_outgoing_min_usd: float = 500.0,
     ) -> BotConfig:
         return self._config
 
@@ -677,12 +1111,21 @@ class InMemoryDatabase:
         return self._config
 
     async def update_bot_config(
-        self, *, alert_chat_id: Optional[int] = None, default_min_usd: Optional[float] = None
+        self,
+        *,
+        alert_chat_id: Optional[int] = None,
+        default_min_usd: Optional[float] = None,
+        priority_outgoing_enabled: Optional[bool] = None,
+        priority_outgoing_min_usd: Optional[float] = None,
     ) -> BotConfig:
         if alert_chat_id is not None:
             self._config.alert_chat_id = int(alert_chat_id)
         if default_min_usd is not None:
             self._config.default_min_usd = float(default_min_usd)
+        if priority_outgoing_enabled is not None:
+            self._config.priority_outgoing_enabled = bool(priority_outgoing_enabled)
+        if priority_outgoing_min_usd is not None:
+            self._config.priority_outgoing_min_usd = float(priority_outgoing_min_usd)
         self._config.updated_at = utc_now().isoformat()
         return self._config
 
@@ -768,3 +1211,153 @@ class InMemoryDatabase:
 
     async def list_worker_heartbeats(self) -> list[WorkerHeartbeat]:
         return sorted(self._heartbeats.values(), key=lambda h: h.worker_name)
+
+    async def list_bot_admins(self) -> list[BotAdmin]:
+        return sorted(self._admins.values(), key=lambda a: a.user_id)
+
+    async def is_delegated_admin(self, user_id: int) -> bool:
+        return int(user_id) in self._admins
+
+    async def add_bot_admin(
+        self, user_id: int, added_by: int, label: Optional[str] = None
+    ) -> BotAdmin:
+        uid = int(user_id)
+        clean_label = label.strip()[:80] if label and label.strip() else None
+        existing = self._admins.get(uid)
+        admin = BotAdmin(
+            user_id=uid,
+            added_by=int(added_by),
+            label=clean_label or (existing.label if existing else None),
+            created_at=existing.created_at if existing else utc_now().isoformat(),
+        )
+        self._admins[uid] = admin
+        return admin
+
+    async def remove_bot_admin(self, user_id: int) -> bool:
+        return self._admins.pop(int(user_id), None) is not None
+
+    async def upsert_bot_user(
+        self,
+        chat_id: int,
+        *,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+        is_active: bool = True,
+    ) -> BotUser:
+        cid = int(chat_id)
+        now_iso = utc_now().isoformat()
+        existing = self._users.get(cid)
+        user = BotUser(
+            chat_id=cid,
+            username=username,
+            first_name=first_name,
+            is_active=bool(is_active),
+            created_at=existing.created_at if existing else now_iso,
+            updated_at=now_iso,
+        )
+        self._users[cid] = user
+        return user
+
+    async def get_bot_user(self, chat_id: int) -> Optional[BotUser]:
+        return self._users.get(int(chat_id))
+
+    async def set_bot_user_active(self, chat_id: int, is_active: bool) -> bool:
+        user = self._users.get(int(chat_id))
+        if not user:
+            return False
+        user.is_active = bool(is_active)
+        user.updated_at = utc_now().isoformat()
+        return True
+
+    async def list_active_bot_users(self) -> list[BotUser]:
+        return [u for u in self._users.values() if u.is_active]
+
+    async def count_bot_users(self) -> tuple[int, int]:
+        active = sum(1 for u in self._users.values() if u.is_active)
+        return active, len(self._users)
+
+    async def list_watched_wallets(
+        self, *, chain: Optional[str] = None, active_only: bool = False
+    ) -> list[WatchedWallet]:
+        res = list(self._wallets.values())
+        if chain:
+            res = [w for w in res if w.chain.lower() == chain.lower()]
+        if active_only:
+            res = [w for w in res if w.is_active]
+        return sorted(res, key=lambda w: w.id or 0)
+
+    async def get_watched_wallet_by_id(self, wallet_id: int) -> Optional[WatchedWallet]:
+        return self._wallets.get(int(wallet_id))
+
+    async def get_watched_wallet(self, chain: str, wallet_address: str) -> Optional[WatchedWallet]:
+        for w in self._wallets.values():
+            if (
+                w.chain.lower() == chain.lower()
+                and w.wallet_address.lower() == wallet_address.lower()
+            ):
+                return w
+        return None
+
+    async def upsert_watched_wallet(self, wallet: WatchedWallet) -> WatchedWallet:
+        existing = await self.get_watched_wallet(wallet.chain, wallet.wallet_address)
+        now_iso = utc_now().isoformat()
+        if existing and existing.id is not None:
+            wallet.id = existing.id
+            wallet.created_at = existing.created_at
+            wallet.updated_at = now_iso
+            self._wallets[existing.id] = wallet
+            return wallet
+
+        wallet.id = self._next_wallet_id
+        self._next_wallet_id += 1
+        wallet.created_at = now_iso
+        wallet.updated_at = now_iso
+        self._wallets[wallet.id] = wallet
+        return wallet
+
+    async def update_watched_wallet(
+        self, wallet_id: int, **fields: Any
+    ) -> Optional[WatchedWallet]:
+        w = self._wallets.get(int(wallet_id))
+        if not w:
+            return None
+        for key, value in fields.items():
+            if hasattr(w, key):
+                setattr(w, key, value)
+        w.updated_at = utc_now().isoformat()
+        return w
+
+    async def update_wallet_last_checked_block(
+        self, wallet_ids: list[int], block_number: int
+    ) -> None:
+        for wid in wallet_ids:
+            if wid in self._wallets:
+                self._wallets[wid].last_checked_block = int(block_number)
+
+    async def delete_watched_wallet(self, wallet_id: int) -> bool:
+        return self._wallets.pop(int(wallet_id), None) is not None
+
+    async def claim_wallet_event_if_new(self, event: WalletEvent) -> bool:
+        if event.event_key in self._wallet_events:
+            return False
+        self._wallet_events[event.event_key] = event
+        return True
+
+    async def mark_wallet_event_alert_sent(self, event_key: str, alert_sent: bool = True) -> None:
+        if event_key in self._wallet_events:
+            self._wallet_events[event_key].alert_sent = bool(alert_sent)
+
+    async def list_wallet_events_since(
+        self, chain: str, wallet_address: str, hours: int
+    ) -> list[WalletEvent]:
+        cutoff = utc_now() - timedelta(hours=max(1, int(hours)))
+        matched: list[WalletEvent] = []
+        for ev in self._wallet_events.values():
+            if (
+                ev.chain.lower() == chain.lower()
+                and ev.wallet_address.lower() == wallet_address.lower()
+                and _parse_iso_datetime(ev.block_timestamp) >= cutoff
+            ):
+                matched.append(ev)
+        matched.sort(key=lambda e: e.block_timestamp, reverse=True)
+        return matched

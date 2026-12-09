@@ -37,7 +37,13 @@ liquidity-radar-bot/
 - **Persistent Deduplication:** Atomic `INSERT ... ON CONFLICT (tx_hash, log_index) DO NOTHING RETURNING id` in `processed_events` with an in-memory LRU pre-filter so restarts or overlapping WS/polling events never send duplicate alerts.
 - **Multi-RPC & WebSocket Failover:** Comma-separated RPC and WSS URLs per chain with automatic failover, exponential cooldown on HTTP 429 / timeouts / 5xx, and adaptive `eth_getLogs` chunk shrinking.
 - **Self-Healing Watchdog:** Tracks monotonic heartbeats for every critical worker (`http_health_server`, `telegram_bot`, `ws_<chain>`, `poller_<chain>`), cancels stalled tasks, restarts failed tasks with exponential backoff + jitter, and persists status to `worker_heartbeats`.
-- **Admin-Only Control Panel:** Strictly gated to `ADMIN_ID` across all commands (`/start`, `/admin`, `/live`, `/health`), inline callbacks, and text prompts.
+- **Built-in Multi-Chain Asset Registry + Env Overrides:** Includes native assets (`BNB`, `ETH`, `POL`) and major stablecoins (`USDT`, `USDC`, `DAI`, `FDUSD`, `BUSD`, `USDbC`) per chain, plus custom tokens via `EXTRA_TOKENS_JSON` or per-chain `BSC_EXTRA_TOKENS` / `ETH_EXTRA_TOKENS` / `BASE_EXTRA_TOKENS` / `ARB_EXTRA_TOKENS` / `POLYGON_EXTRA_TOKENS`.
+- **Target Wallet / Contract Monitoring & Priority Outgoing Alerts:** Track incoming token/native increases above preset (`$100`, `$500`, `$1,000`, `$2,000`) or custom USD thresholds, inspect **24h / 48h / 72h** incoming & outgoing transactions with totals, and send individual **Priority Outgoing Alerts** to all Admins (Owner + Sub-Admins) and all active opted-in Users.
+- **Role Hierarchy (Owner / Admin / Public Users):**
+  - **Owner (`ADMIN_ID`):** Full control over the bot, plus exclusive access to **👑 Manage Admins** (`bot_admins`) to add or revoke delegated Admins.
+  - **Delegated Admins:** Full access to `/admin`, watchlist management, live liquidity checks, and alert settings, but strictly blocked from adding/removing Admins.
+  - **Regular Users:** Can `/start` the bot to opt into instant DM inbox liquidity alerts (`bot_users`) and `/stop` (or toggle via inline button) anytime; admin commands remain strictly blocked.
+- **Rate-Limited DM Broadcasts:** New qualifying liquidity alerts are deduplicated and broadcast concurrently with pacing to `alert_chat_id` and all active opted-in user DMs; blocked/unreachable DMs (`Forbidden`) are automatically deactivated without disrupting monitoring.
 
 ---
 
@@ -49,6 +55,10 @@ liquidity-radar-bot/
    - `processed_events`
    - `bot_config`
    - `worker_heartbeats`
+   - `bot_admins`
+   - `bot_users`
+   - `watched_wallets`
+   - `wallet_events`
 3. Copy your **Postgres Connection String**:
    - In Supabase: click **Connect** (top toolbar) → **Transaction Pooler** (recommended for Railway IPv4 compatibility, port `6543`) or **Direct Connection** (port `5432`).
    - Example:
@@ -109,14 +119,20 @@ python main.py
 
 ---
 
-## 5. Admin Commands
+## 5. Commands & Role Permissions
 
-- `/start` or `/admin` — Open the interactive Admin Control Panel
+### Public User Commands (Everyone)
+- `/start` — Subscribe to real-time DM liquidity alerts (opens the Admin Control Panel automatically if you are the Owner or a delegated Admin)
+- `/stop` — Pause your personal DM liquidity notifications
+
+### Admin & Owner Commands
+- `/admin` — Open the interactive Admin Control Panel
   - **➕ Add Token:** Pick chain → paste contract address → auto-detect metadata & DEX pair (or watch for future `PairCreated`) → set custom minimum USD threshold
   - **📋 Manage Watchlist:** Paginated list, pause/resume per token, edit `min_usd_threshold`, live check, re-scan DEX pairs, or remove token
   - **📊 Live Liquidity (All):** Concurrent real-time liquidity summary across every tracked token
   - **🔎 Quick Live Check:** Instant live liquidity & reserve report for any contract address on any supported chain
   - **⚙️ Bot & Alert Settings:** View/update `alert_chat_id`, global `default_min_usd`, and send a test alert
-  - **🩺 System Health:** Live Watchdog worker heartbeats, restart counters, uptime, and Postgres DB status
+  - **🩺 System Health:** Live Watchdog worker heartbeats, restart counters, uptime, subscriber stats, and Postgres DB status
+  - **👑 Manage Admins *(Owner Only)*:** Add new Admins by Telegram User ID (with optional label) or revoke existing Admins
 - `/live` — Shortcut to fetch live liquidity for all watchlist tokens
 - `/health` — Shortcut to display live Watchdog telemetry

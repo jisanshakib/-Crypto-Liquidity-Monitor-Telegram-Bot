@@ -1,0 +1,6 @@
+aiohttp>=3.10.0,<4.0.0
+websockets>=13.0,<15.0
+python-telegram-bot>=21.6,<22.0
+python-dotenv>=1.0.1,<2.0.0
+eth-utils>=5.0.0,<6.0.0
+eth-hash[pycryptodome]>=0.7.0,<1.0.0

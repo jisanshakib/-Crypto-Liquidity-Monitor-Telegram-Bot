@@ -1,0 +1,194 @@
+"""Application entry point wiring Supabase, Web3 Radar, Telegram Admin, Watchdog, and Health HTTP."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+import sys
+from typing import Optional
+
+from bot.config import Settings
+from bot.database import SupabaseDatabase
+from bot.health_server import HealthServer
+from bot.logging_config import setup_logging
+from bot.models import LiquidityAlert
+from bot.price_engine import PriceEngine
+from bot.telegram_admin import TelegramAdminBot
+from bot.watchdog import WatchdogSupervisor
+from bot.web3_monitor import Web3LiquidityMonitor
+
+logger = logging.getLogger("bot.main")
+
+
+async def run_application(settings: Optional[Settings] = None) -> None:
+    """Bootstrap all services, register workers with Watchdog, and await shutdown signal."""
+    cfg = settings or Settings.from_env()
+    setup_logging(level=cfg.log_level, log_format=cfg.log_format)
+
+    logger.info(
+        "Starting Multi-Token Crypto Liquidity Monitor Bot",
+        extra={
+            "ctx": {
+                "chains": list(cfg.chains.keys()),
+                "port": cfg.port,
+                "admin_id": cfg.admin_id,
+            }
+        },
+    )
+
+    # 1. Initialize Supabase persistence layer
+    db = SupabaseDatabase(
+        supabase_url=cfg.supabase_url,
+        supabase_key=cfg.supabase_key,
+    )
+    await db.connect()
+    try:
+        bot_cfg = await db.ensure_bot_config(
+            admin_id=cfg.admin_id,
+            default_alert_chat_id=cfg.alert_chat_id,
+            default_min_usd=cfg.default_min_usd,
+        )
+        logger.info(
+            "Supabase connection verified and bot_config loaded",
+            extra={
+                "ctx": {
+                    "alert_chat_id": bot_cfg.alert_chat_id,
+                    "default_min_usd": bot_cfg.default_min_usd,
+                }
+            },
+        )
+    except Exception as exc:
+        logger.error(
+            "Failed to initialize bot_config in Supabase (verify schema was applied)",
+            extra={"ctx": {"error": str(exc)}},
+        )
+        # Continue startup so /health stays reachable and watchdog can self-heal if transient
+
+    # 2. Initialize Price Engine & Watchdog Supervisor
+    price_engine = PriceEngine(
+        chains=cfg.chains,
+        cache_ttl_seconds=cfg.price_cache_ttl_seconds,
+        coingecko_api_key=cfg.coingecko_api_key,
+    )
+    await price_engine.start()
+
+    watchdog = WatchdogSupervisor(
+        db=db,
+        check_interval_seconds=cfg.watchdog_check_interval_seconds,
+        default_heartbeat_timeout_seconds=cfg.watchdog_heartbeat_timeout_seconds,
+        persist_interval_seconds=cfg.watchdog_persist_interval_seconds,
+        base_backoff_seconds=cfg.watchdog_base_backoff_seconds,
+        max_backoff_seconds=cfg.watchdog_max_backoff_seconds,
+    )
+
+    # Late-bound alert dispatch proxy connecting Web3Monitor -> TelegramAdminBot
+    telegram_bot_ref: list[TelegramAdminBot] = []
+
+    async def _dispatch_alert(alert: LiquidityAlert) -> bool:
+        if not telegram_bot_ref:
+            return False
+        return await telegram_bot_ref[0].send_liquidity_alert(alert)
+
+    # 3. Initialize Web3 Monitor, Telegram Admin Bot, and Health Server
+    monitor = Web3LiquidityMonitor(
+        chains=cfg.chains,
+        db=db,
+        price_engine=price_engine,
+        alert_callback=_dispatch_alert,
+        poll_interval_seconds=cfg.poll_interval_seconds,
+        ws_ping_interval_seconds=cfg.ws_ping_interval_seconds,
+        ws_ping_timeout_seconds=cfg.ws_ping_timeout_seconds,
+        rpc_timeout_seconds=cfg.rpc_timeout_seconds,
+        rpc_cooldown_seconds=cfg.rpc_cooldown_seconds,
+        max_catchup_blocks=cfg.max_catchup_blocks,
+        reserve_delta_fallback_enabled=cfg.reserve_delta_fallback_enabled,
+    )
+    await monitor.start()
+
+    telegram_bot = TelegramAdminBot(
+        settings=cfg,
+        db=db,
+        monitor=monitor,
+        watchdog=watchdog,
+    )
+    telegram_bot_ref.append(telegram_bot)
+
+    health_server = HealthServer(
+        host=cfg.host,
+        port=cfg.port,
+        watchdog=watchdog,
+        db=db,
+        rpc_health_fn=monitor.get_rpc_health,
+    )
+
+    # 4. Register all critical workers with the Watchdog Supervisor
+    watchdog.register_worker(
+        "http_health_server",
+        health_server.run,
+        heartbeat_timeout_seconds=60.0,
+    )
+    watchdog.register_worker(
+        "telegram_bot",
+        telegram_bot.run,
+        heartbeat_timeout_seconds=cfg.watchdog_heartbeat_timeout_seconds,
+    )
+
+    for chain_key in cfg.chains:
+        # Capture loop variable cleanly via default argument
+        watchdog.register_worker(
+            f"ws_{chain_key}",
+            lambda hb, ck=chain_key: monitor.run_ws_listener(ck, hb),
+            heartbeat_timeout_seconds=cfg.watchdog_heartbeat_timeout_seconds,
+        )
+        watchdog.register_worker(
+            f"poller_{chain_key}",
+            lambda hb, ck=chain_key: monitor.run_block_poller(ck, hb),
+            heartbeat_timeout_seconds=max(
+                cfg.watchdog_heartbeat_timeout_seconds, cfg.poll_interval_seconds * 6
+            ),
+        )
+
+    # 5. Setup graceful shutdown event for SIGINT & SIGTERM
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _request_shutdown(sig_name: str) -> None:
+        if not stop_event.is_set():
+            logger.info("Received shutdown signal", extra={"ctx": {"signal": sig_name}})
+            stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _request_shutdown, sig.name)
+        except NotImplementedError:
+            # Windows ProactorEventLoop does not support add_signal_handler
+            signal.signal(sig, lambda _s, _f, name=sig.name: _request_shutdown(name))
+
+    # 6. Launch all supervised workers and wait until shutdown
+    await watchdog.start()
+    logger.info("All workers launched under Watchdog supervision")
+
+    try:
+        await stop_event.wait()
+    finally:
+        logger.info("Shutting down gracefully...")
+        await watchdog.stop_all()
+        await monitor.close()
+        await price_engine.close()
+        await db.close()
+        logger.info("Shutdown complete")
+
+
+def main() -> None:
+    try:
+        asyncio.run(run_application())
+    except KeyboardInterrupt:
+        pass
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

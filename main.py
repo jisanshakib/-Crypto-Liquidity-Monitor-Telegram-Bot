@@ -1,4 +1,4 @@
-"""Application entry point wiring Supabase, Web3 Radar, Telegram Admin, Watchdog, and Health HTTP."""
+"""Application entry point wiring Postgres, Web3 Radar, Telegram Admin, Watchdog, and Health HTTP."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sys
 from typing import Optional
 
 from bot.config import Settings
-from bot.database import SupabaseDatabase
+from bot.database import PostgresDatabase
 from bot.health_server import HealthServer
 from bot.logging_config import setup_logging
 from bot.models import LiquidityAlert
@@ -37,20 +37,22 @@ async def run_application(settings: Optional[Settings] = None) -> None:
         },
     )
 
-    # 1. Initialize Supabase persistence layer
-    db = SupabaseDatabase(
-        supabase_url=cfg.supabase_url,
-        supabase_key=cfg.supabase_key,
+    # 1. Initialize PostgreSQL asyncpg pool (direct or Supabase pooler via DATABASE_URL)
+    db = PostgresDatabase(
+        database_url=cfg.database_url,
+        min_size=cfg.db_pool_min_size,
+        max_size=cfg.db_pool_max_size,
+        command_timeout=cfg.db_command_timeout_seconds,
     )
-    await db.connect()
     try:
+        await db.connect()
         bot_cfg = await db.ensure_bot_config(
             admin_id=cfg.admin_id,
             default_alert_chat_id=cfg.alert_chat_id,
             default_min_usd=cfg.default_min_usd,
         )
         logger.info(
-            "Supabase connection verified and bot_config loaded",
+            "PostgreSQL connection pool verified and bot_config loaded",
             extra={
                 "ctx": {
                     "alert_chat_id": bot_cfg.alert_chat_id,
@@ -60,10 +62,10 @@ async def run_application(settings: Optional[Settings] = None) -> None:
         )
     except Exception as exc:
         logger.error(
-            "Failed to initialize bot_config in Supabase (verify schema was applied)",
+            "Failed to initialize PostgreSQL pool or bot_config (verify DATABASE_URL and schema)",
             extra={"ctx": {"error": str(exc)}},
         )
-        # Continue startup so /health stays reachable and watchdog can self-heal if transient
+        # Continue startup so /health stays reachable and the pool can auto-connect when DB recovers
 
     # 2. Initialize Price Engine & Watchdog Supervisor
     price_engine = PriceEngine(

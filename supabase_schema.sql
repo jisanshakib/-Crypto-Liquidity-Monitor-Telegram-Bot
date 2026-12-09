@@ -94,37 +94,39 @@ CREATE TRIGGER trg_bot_config_updated_at
     EXECUTE FUNCTION public.set_updated_at();
 
 
--- 6. Row Level Security (Optional best practice; service_role bypasses RLS automatically)
+-- 6. Row Level Security (Direct `postgres` user & Supabase `service_role` bypass RLS automatically)
 ALTER TABLE public.watched_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.processed_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bot_config ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.worker_heartbeats ENABLE ROW LEVEL SECURITY;
 
--- Allow full access for authenticated service_role (explicit policy for clarity)
+-- Add service_role policies when running on Supabase (no-op on standard PostgreSQL)
 DO $$
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies WHERE tablename = 'watched_tokens' AND policyname = 'service_role_all_watched_tokens'
-    ) THEN
-        CREATE POLICY service_role_all_watched_tokens ON public.watched_tokens
-            FOR ALL TO service_role USING (true) WITH CHECK (true);
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies WHERE tablename = 'processed_events' AND policyname = 'service_role_all_processed_events'
-    ) THEN
-        CREATE POLICY service_role_all_processed_events ON public.processed_events
-            FOR ALL TO service_role USING (true) WITH CHECK (true);
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies WHERE tablename = 'bot_config' AND policyname = 'service_role_all_bot_config'
-    ) THEN
-        CREATE POLICY service_role_all_bot_config ON public.bot_config
-            FOR ALL TO service_role USING (true) WITH CHECK (true);
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_policies WHERE tablename = 'worker_heartbeats' AND policyname = 'service_role_all_worker_heartbeats'
-    ) THEN
-        CREATE POLICY service_role_all_worker_heartbeats ON public.worker_heartbeats
-            FOR ALL TO service_role USING (true) WITH CHECK (true);
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'watched_tokens' AND policyname = 'service_role_all_watched_tokens'
+        ) THEN
+            CREATE POLICY service_role_all_watched_tokens ON public.watched_tokens
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'processed_events' AND policyname = 'service_role_all_processed_events'
+        ) THEN
+            CREATE POLICY service_role_all_processed_events ON public.processed_events
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'bot_config' AND policyname = 'service_role_all_bot_config'
+        ) THEN
+            CREATE POLICY service_role_all_bot_config ON public.bot_config
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'worker_heartbeats' AND policyname = 'service_role_all_worker_heartbeats'
+        ) THEN
+            CREATE POLICY service_role_all_worker_heartbeats ON public.worker_heartbeats
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
     END IF;
 END $$;

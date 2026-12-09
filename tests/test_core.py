@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import ssl
 import unittest
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+from unittest.mock import patch
 
+import bot.database as database_module
 from bot.abis import TOPIC_MINT_V2, TOPIC_PAIR_CREATED
 from bot.config import Settings, build_default_chains
-from bot.database import InMemoryDatabase, LRUDedupCache
+from bot.database import (
+    InMemoryDatabase,
+    LRUDedupCache,
+    PostgresDatabase,
+    normalize_postgres_dsn,
+    prepare_asyncpg_connection_params,
+)
 from bot.health_server import HealthServer
-from bot.models import LiquidityAlert, LiquiditySnapshot, ProcessedEvent, WatchedToken
+from bot.models import LiquidityAlert, LiquiditySnapshot, ProcessedEvent, WatchedToken, WorkerHeartbeat
 from bot.price_engine import (
     PriceEngine,
     calculate_added_liquidity_usd,
@@ -389,8 +401,7 @@ class TestAdminGatingAndFormatting(unittest.TestCase):
             telegram_bot_token="dummy",
             admin_id=12345678,
             alert_chat_id=12345678,
-            supabase_url="https://example.supabase.co",
-            supabase_key="dummy",
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
         )
         db = InMemoryDatabase(admin_id=12345678)
         price_engine = PriceEngine(chains=settings.chains)
@@ -474,6 +485,207 @@ class TestAdminGatingAndFormatting(unittest.TestCase):
         summary = pool.get_health_summary()
         self.assertFalse(summary[0]["healthy"])
         self.assertTrue(summary[1]["healthy"])
+
+
+class TestPostgresConfigAndDatabase(unittest.IsolatedAsyncioTestCase):
+    def test_settings_from_env_uses_database_url_solely(self) -> None:
+        env = {
+            "TELEGRAM_BOT_TOKEN": "123:token",
+            "ADMIN_ID": "42",
+            "DATABASE_URL": "postgresql://postgres.ref:secret@aws-0-us-east-1.pooler.supabase.com:6543/postgres",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Settings.from_env()
+        self.assertEqual(cfg.admin_id, 42)
+        self.assertEqual(cfg.alert_chat_id, 42)
+        self.assertEqual(
+            cfg.database_url,
+            "postgresql://postgres.ref:secret@aws-0-us-east-1.pooler.supabase.com:6543/postgres",
+        )
+
+    def test_settings_from_env_fallback_to_supabase_db_url_and_scheme_norm(self) -> None:
+        env = {
+            "TELEGRAM_BOT_TOKEN": "123:token",
+            "ADMIN_ID": "42",
+            "SUPABASE_DB_URL": "postgres://postgres:secret@db.ref.supabase.co:5432/postgres",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = Settings.from_env()
+        self.assertEqual(
+            cfg.database_url,
+            "postgresql://postgres:secret@db.ref.supabase.co:5432/postgres",
+        )
+
+    def test_settings_from_env_rejects_https_url_as_database_url(self) -> None:
+        env = {
+            "TELEGRAM_BOT_TOKEN": "123:token",
+            "ADMIN_ID": "42",
+            "DATABASE_URL": "https://ref.supabase.co",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(ValueError):
+                Settings.from_env()
+
+    def test_prepare_asyncpg_connection_params_ssl_and_pgbouncer(self) -> None:
+        # Supabase transaction pooler defaults to ssl="require" and strips pgbouncer=true
+        dsn, ssl_arg = prepare_asyncpg_connection_params(
+            "postgres://postgres.ref:pw@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require"
+        )
+        self.assertTrue(dsn.startswith("postgresql://"))
+        self.assertNotIn("pgbouncer=", dsn)
+        self.assertNotIn("sslmode=", dsn)
+        self.assertEqual(ssl_arg, "require")
+
+        # Localhost defaults to plaintext
+        _, local_ssl = prepare_asyncpg_connection_params(
+            "postgresql://postgres:pw@localhost:5432/postgres"
+        )
+        self.assertFalse(local_ssl)
+
+        # Explicit sslmode=disable overrides remote default
+        _, disabled_ssl = prepare_asyncpg_connection_params(
+            "postgresql://postgres:pw@db.example.com:5432/postgres?sslmode=disable"
+        )
+        self.assertFalse(disabled_ssl)
+
+        # Explicit sslmode=verify-full returns SSLContext
+        _, verified_ssl = prepare_asyncpg_connection_params(
+            "postgresql://postgres:pw@db.example.com:5432/postgres?sslmode=verify-full"
+        )
+        self.assertIsInstance(verified_ssl, ssl.SSLContext)
+        self.assertEqual(normalize_postgres_dsn("postgres://u:p@h/db"), "postgresql://u:p@h/db")
+
+    async def test_postgres_database_pool_operations_dedup_and_retry(self) -> None:
+        captured_pool_kwargs: dict[str, Any] = {}
+        executed_queries: list[tuple[str, tuple[Any, ...]]] = []
+        claimed_events: set[tuple[str, int]] = set()
+        ping_attempts = 0
+
+        class _FakeConn:
+            async def fetchval(self, sql: str, *args: Any) -> Any:
+                nonlocal ping_attempts
+                executed_queries.append((sql, args))
+                if sql.strip() == "SELECT 1":
+                    ping_attempts += 1
+                    if ping_attempts == 1:
+                        raise OSError("transient connection drop")
+                    return 1
+                if "FROM public.processed_events" in sql:
+                    return 1 if (args[0], args[1]) in claimed_events else None
+                return 0
+
+            async def fetchrow(self, sql: str, *args: Any) -> Any:
+                executed_queries.append((sql, args))
+                if "INSERT INTO public.processed_events" in sql:
+                    key = (args[0], args[1])
+                    if key in claimed_events:
+                        return None
+                    claimed_events.add(key)
+                    return {"id": 1}
+                if "INSERT INTO public.watched_tokens" in sql:
+                    now = datetime.now(timezone.utc)
+                    return {
+                        "id": 7,
+                        "chain": args[0],
+                        "token_address": args[1],
+                        "symbol": args[2],
+                        "name": args[3],
+                        "decimals": args[4],
+                        "pair_address": args[5],
+                        "dex_name": args[6],
+                        "min_usd_threshold": args[7],
+                        "is_active": args[8],
+                        "last_checked_block": args[9],
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                return None
+
+            async def fetch(self, sql: str, *args: Any) -> list[Any]:
+                executed_queries.append((sql, args))
+                return []
+
+            async def execute(self, sql: str, *args: Any) -> str:
+                executed_queries.append((sql, args))
+                return "OK"
+
+        class _FakePool:
+            def __init__(self) -> None:
+                self._closed = False
+                self.closed_called = False
+
+            @asynccontextmanager
+            async def acquire(self) -> Any:
+                yield _FakeConn()
+
+            async def close(self) -> None:
+                self._closed = True
+                self.closed_called = True
+
+        fake_pool = _FakePool()
+
+        class _FakeAsyncpg:
+            @staticmethod
+            async def create_pool(**kwargs: Any) -> _FakePool:
+                captured_pool_kwargs.update(kwargs)
+                return fake_pool
+
+        with patch.object(database_module, "asyncpg", _FakeAsyncpg):
+            db = PostgresDatabase(
+                "postgresql://postgres.ref:pw@aws-0-us-east-1.pooler.supabase.com:6543/postgres",
+                min_size=1,
+                max_size=5,
+                command_timeout=12.0,
+            )
+            await db.connect()
+
+            # Verify PgBouncer / Supavisor compatibility
+            self.assertEqual(captured_pool_kwargs["statement_cache_size"], 0)
+            self.assertEqual(captured_pool_kwargs["ssl"], "require")
+            self.assertEqual(captured_pool_kwargs["min_size"], 1)
+            self.assertEqual(captured_pool_kwargs["max_size"], 5)
+
+            # Retry works transparently on transient OSError
+            self.assertTrue(await db.ping())
+            self.assertEqual(ping_attempts, 2)
+
+            # Upsert watched token
+            saved = await db.upsert_watched_token(
+                WatchedToken(
+                    chain="bsc",
+                    token_address="0x1111111111111111111111111111111111111111",
+                    symbol="RADAR",
+                    name="Radar Token",
+                    decimals=18,
+                    min_usd_threshold=500.0,
+                )
+            )
+            self.assertEqual(saved.id, 7)
+
+            # Column whitelist rejects arbitrary SQL column injection
+            with self.assertRaises(ValueError):
+                await db.update_watched_token(7, malicious_col="DROP TABLE")
+
+            # Batch block update & worker heartbeat upsert
+            await db.update_last_checked_block([7, 8], 123456)
+            await db.upsert_worker_heartbeat(WorkerHeartbeat(worker_name="ws_bsc", status="running"))
+
+            # Atomic deduplication on (tx_hash, log_index)
+            ev = ProcessedEvent(
+                tx_hash="0x" + "9" * 64,
+                log_index=2,
+                chain="bsc",
+                token_address="0x" + "1" * 40,
+                pair_address="0x" + "2" * 40,
+                added_native=3.0,
+                added_usd=1800.0,
+                total_pool_usd=9000.0,
+            )
+            self.assertTrue(await db.claim_event_if_new(ev))
+            self.assertFalse(await db.claim_event_if_new(ev))
+
+            await db.close()
+            self.assertTrue(fake_pool.closed_called)
 
 
 if __name__ == "__main__":

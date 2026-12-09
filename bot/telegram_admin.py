@@ -634,7 +634,7 @@ class TelegramAdminBot:
             "",
             f"📡 <b>Overall:</b> {status_badge}",
             f"⏱️ <b>Uptime:</b> {uptime_min} min ({int(tel['uptime_seconds'])}s)",
-            f"🗄️ <b>Supabase DB:</b> {'🟢 Connected' if db_ok else '🔴 Unreachable'}",
+            f"🗄️ <b>Postgres DB:</b> {'🟢 Connected' if db_ok else '🔴 Unreachable'}",
             "",
             "<b>Supervised Workers:</b>",
         ]

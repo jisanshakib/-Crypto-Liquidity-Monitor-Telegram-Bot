@@ -1,6 +1,6 @@
 # Multi-Token Crypto Liquidity Monitor Telegram Bot
 
-A production-grade, self-healing EVM liquidity radar and admin-controlled Telegram bot designed for 24/7 operation on **Railway** with **Supabase** persistence and an integrated `/health` HTTP telemetry endpoint.
+A production-grade, self-healing EVM liquidity radar and admin-controlled Telegram bot designed for 24/7 operation on **Railway** with direct **PostgreSQL / Supabase (`DATABASE_URL`)** persistence via `asyncpg` and an integrated `/health` HTTP telemetry endpoint.
 
 ---
 
@@ -8,20 +8,20 @@ A production-grade, self-healing EVM liquidity radar and admin-controlled Telegr
 
 ```
 liquidity-radar-bot/
-├── main.py                  # Orchestrator, signal handling, graceful shutdown
+├── main.py                  # Orchestrator, signal handling, graceful startup/shutdown
 ├── bot/
 │   ├── abis.py              # Minimal ERC-20, Uniswap V2 Factory/Pair, Chainlink ABIs & topic hashes
 │   ├── config.py            # Typed settings, multi-chain EVM registry (BSC, Base, ETH, Arb, Polygon)
 │   ├── models.py            # Shared dataclasses for DB rows, liquidity snapshots, and alerts
 │   ├── logging_config.py    # Structured JSON (Railway) & console logging
-│   ├── database.py          # Async Supabase PostgREST client with retry & atomic deduplication
+│   ├── database.py          # Async PostgreSQL pool (asyncpg, PgBouncer/Supavisor-safe) & atomic deduplication
 │   ├── price_engine.py      # Multi-source USD oracle (DefiLlama -> CoinGecko -> Chainlink -> stale cache)
 │   ├── web3_monitor.py      # Multi-RPC failover pool, WebSocket eth_subscribe fast path, block poller & reserve fallback
 │   ├── telegram_admin.py    # Admin-only inline control panel & HTML alert dispatcher
 │   ├── watchdog.py          # Self-healing supervisor tracking heartbeats & auto-restarting stalled/failed workers
 │   └── health_server.py     # Lightweight aiohttp HTTP server exposing GET /health on $PORT
 ├── supabase_schema.sql      # Idempotent PostgreSQL schema + indexes + triggers
-├── requirements.txt         # Lean, C-compiler-free async Python dependencies
+├── requirements.txt         # Lean async Python dependencies (asyncpg, aiohttp, websockets, python-telegram-bot)
 ├── Dockerfile               # Python 3.12 slim production container
 ├── railway.json             # Railway build, start, and /health check config
 ├── Procfile                 # Process definition for Railway / PaaS
@@ -31,27 +31,31 @@ liquidity-radar-bot/
 ```
 
 ### Key Production Features
+- **Single Postgres Connection String (`DATABASE_URL`):** Connects directly via an `asyncpg` connection pool (`statement_cache_size=0` + TLS SSL) compatible with Supabase Transaction Pooler (Supavisor/PgBouncer port `6543`), Supabase Direct Postgres (`5432`), or Railway Postgres — no `SUPABASE_URL` or `SUPABASE_SERVICE_ROLE_KEY` required.
 - **Dual-Path Real-Time Detection:** Primary WebSocket `eth_subscribe` log stream (`PairCreated` on DEX factories + `Mint` on active watched pairs) paired with an adaptive chunked `eth_getLogs` catch-up poller and a reserve-increase fallback detector.
 - **Accurate USD Liquidity Valuation:** Decimal-safe on-chain reserve math with multi-provider USD pricing (DefiLlama → CoinGecko → on-chain Chainlink USD feeds → stale-cache fallback) and automatic stablecoin recognition.
-- **Persistent Deduplication:** Unique `(tx_hash, log_index)` constraint in Supabase `processed_events` with an in-memory LRU pre-filter so restarts or overlapping WS/polling events never send duplicate alerts.
+- **Persistent Deduplication:** Atomic `INSERT ... ON CONFLICT (tx_hash, log_index) DO NOTHING RETURNING id` in `processed_events` with an in-memory LRU pre-filter so restarts or overlapping WS/polling events never send duplicate alerts.
 - **Multi-RPC & WebSocket Failover:** Comma-separated RPC and WSS URLs per chain with automatic failover, exponential cooldown on HTTP 429 / timeouts / 5xx, and adaptive `eth_getLogs` chunk shrinking.
 - **Self-Healing Watchdog:** Tracks monotonic heartbeats for every critical worker (`http_health_server`, `telegram_bot`, `ws_<chain>`, `poller_<chain>`), cancels stalled tasks, restarts failed tasks with exponential backoff + jitter, and persists status to `worker_heartbeats`.
 - **Admin-Only Control Panel:** Strictly gated to `ADMIN_ID` across all commands (`/start`, `/admin`, `/live`, `/health`), inline callbacks, and text prompts.
 
 ---
 
-## 1. Supabase Setup
+## 1. Database Setup (Supabase Postgres or Standard PostgreSQL)
 
-1. Create a free project at [supabase.com](https://supabase.com).
-2. Open the **SQL Editor** in your Supabase dashboard.
-3. Paste and run the entire contents of [`supabase_schema.sql`](supabase_schema.sql). This creates:
+1. Create a Supabase project at [supabase.com](https://supabase.com) (or provision a Railway PostgreSQL service).
+2. Run [`supabase_schema.sql`](supabase_schema.sql) once in the **Supabase SQL Editor** (or via `psql "$DATABASE_URL" -f supabase_schema.sql`). This creates:
    - `watched_tokens`
    - `processed_events`
    - `bot_config`
    - `worker_heartbeats`
-4. Navigate to **Project Settings → API** and copy:
-   - **Project URL** (`SUPABASE_URL`)
-   - **service_role secret key** (`SUPABASE_SERVICE_ROLE_KEY`)
+3. Copy your **Postgres Connection String**:
+   - In Supabase: click **Connect** (top toolbar) → **Transaction Pooler** (recommended for Railway IPv4 compatibility, port `6543`) or **Direct Connection** (port `5432`).
+   - Example:
+     ```
+     postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres
+     ```
+   - Set it as `DATABASE_URL` (or `SUPABASE_DB_URL` as an accepted fallback). No `SUPABASE_URL` or `SUPABASE_SERVICE_ROLE_KEY` is needed.
 
 ---
 
@@ -74,8 +78,7 @@ liquidity-radar-bot/
    - `TELEGRAM_BOT_TOKEN`
    - `ADMIN_ID`
    - `ALERT_CHAT_ID` *(optional, defaults to `ADMIN_ID`)*
-   - `SUPABASE_URL`
-   - `SUPABASE_SERVICE_ROLE_KEY`
+   - `DATABASE_URL` *(your Supabase Pooler/Direct Postgres URL — or `SUPABASE_DB_URL`)*
    - `ENABLED_CHAINS` *(e.g. `bsc,base,ethereum`)*
    - *(Recommended)* Dedicated RPC/WS endpoints (`BSC_RPC_URLS`, `BSC_WS_URLS`, `BASE_RPC_URLS`, `BASE_WS_URLS`, `ETH_RPC_URLS`, `ETH_WS_URLS`) from Alchemy, QuickNode, Ankr, or Chainstack for zero rate limiting.
 5. Enable a public domain under **Settings → Networking → Generate Domain**.
@@ -95,7 +98,7 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate  |  Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-# Edit .env with your credentials
+# Edit .env with TELEGRAM_BOT_TOKEN, ADMIN_ID, and DATABASE_URL
 
 # Run automated tests
 python -m unittest discover -s tests -v
@@ -114,6 +117,6 @@ python main.py
   - **📊 Live Liquidity (All):** Concurrent real-time liquidity summary across every tracked token
   - **🔎 Quick Live Check:** Instant live liquidity & reserve report for any contract address on any supported chain
   - **⚙️ Bot & Alert Settings:** View/update `alert_chat_id`, global `default_min_usd`, and send a test alert
-  - **🩺 System Health:** Live Watchdog worker heartbeats, restart counters, uptime, and Supabase status
+  - **🩺 System Health:** Live Watchdog worker heartbeats, restart counters, uptime, and Postgres DB status
 - `/live` — Shortcut to fetch live liquidity for all watchlist tokens
 - `/health` — Shortcut to display live Watchdog telemetry

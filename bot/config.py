@@ -372,12 +372,16 @@ class Settings:
     telegram_bot_token: str
     admin_id: int
     alert_chat_id: int
-    supabase_url: str
-    supabase_key: str
+    database_url: str
 
     default_min_usd: float = 1000.0
     port: int = 8080
     host: str = "0.0.0.0"
+
+    # Database pool tuning
+    db_pool_min_size: int = 1
+    db_pool_max_size: int = 10
+    db_command_timeout_seconds: float = 15.0
 
     # Logging
     log_level: str = "INFO"
@@ -411,10 +415,9 @@ class Settings:
         token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         admin_id_raw = os.getenv("ADMIN_ID", "").strip()
         alert_chat_raw = os.getenv("ALERT_CHAT_ID", "").strip()
-        supabase_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
-        supabase_key = (
-            os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
-            or os.getenv("SUPABASE_KEY", "").strip()
+        database_url = (
+            os.getenv("DATABASE_URL", "").strip()
+            or os.getenv("SUPABASE_DB_URL", "").strip()
         )
 
         missing = []
@@ -422,14 +425,20 @@ class Settings:
             missing.append("TELEGRAM_BOT_TOKEN")
         if not admin_id_raw:
             missing.append("ADMIN_ID")
-        if not supabase_url:
-            missing.append("SUPABASE_URL")
-        if not supabase_key:
-            missing.append("SUPABASE_KEY (or SUPABASE_SERVICE_ROLE_KEY)")
+        if not database_url:
+            missing.append("DATABASE_URL (or SUPABASE_DB_URL)")
 
         if missing:
             raise ValueError(
                 f"Missing required environment variable(s): {', '.join(missing)}"
+            )
+
+        if database_url.startswith("postgres://"):
+            database_url = "postgresql://" + database_url[len("postgres://") :]
+        elif not database_url.startswith("postgresql://"):
+            raise ValueError(
+                "DATABASE_URL must be a valid PostgreSQL connection string "
+                "starting with 'postgresql://' or 'postgres://'"
             )
 
         try:
@@ -446,11 +455,13 @@ class Settings:
             telegram_bot_token=token,
             admin_id=admin_id,
             alert_chat_id=alert_chat_id,
-            supabase_url=supabase_url,
-            supabase_key=supabase_key,
+            database_url=database_url,
             default_min_usd=_parse_float_env("DEFAULT_MIN_USD", 1000.0),
             port=_parse_int_env("PORT", 8080),
             host=os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0",
+            db_pool_min_size=_parse_int_env("DB_POOL_MIN_SIZE", 1),
+            db_pool_max_size=_parse_int_env("DB_POOL_MAX_SIZE", 10),
+            db_command_timeout_seconds=_parse_float_env("DB_COMMAND_TIMEOUT", 15.0),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
             log_format=os.getenv("LOG_FORMAT", "json").strip().lower(),
             poll_interval_seconds=_parse_float_env("POLL_INTERVAL_SECONDS", 8.0),

@@ -1148,22 +1148,27 @@ class Web3LiquidityMonitor:
         log: dict[str, Any],
         watched_tokens: list[WatchedToken],
         watched_wallets: Optional[list[WatchedWallet]] = None,
-    ) -> None:
-        """Process a single PairCreated, Mint, or ERC-20 Transfer log with per-event error isolation."""
+    ) -> bool:
+        """Process a single PairCreated, Mint, or ERC-20 Transfer log with per-event error isolation.
+
+        Returns False if any event was deferred (e.g., transient $0 price or failed alert dispatch)
+        so the caller retains its block cursor and retries on the next poll pass.
+        """
         if log.get("removed"):
-            return
+            return True
         topics = log.get("topics") or []
         if not topics:
-            return
+            return True
 
         topic0 = str(topics[0]).lower()
         try:
             if topic0 == TOPIC_PAIR_CREATED:
-                await self._handle_pair_created_log(chain, log, watched_tokens)
-            elif topic0 == TOPIC_MINT_V2:
-                await self._handle_mint_log(chain, log, watched_tokens)
-            elif topic0 == TOPIC_TRANSFER and watched_wallets:
-                await self._handle_wallet_transfer_log(chain, log, watched_wallets)
+                return await self._handle_pair_created_log(chain, log, watched_tokens)
+            if topic0 == TOPIC_MINT_V2:
+                return await self._handle_mint_log(chain, log, watched_tokens)
+            if topic0 == TOPIC_TRANSFER and watched_wallets:
+                return await self._handle_wallet_transfer_log(chain, log, watched_wallets)
+            return True
         except Exception as exc:
             logger.error(
                 "Isolated error while processing EVM log",
@@ -1176,13 +1181,14 @@ class Web3LiquidityMonitor:
                     }
                 },
             )
+            return True
 
     async def _handle_pair_created_log(
         self,
         chain: ChainConfig,
         log: dict[str, Any],
         watched_tokens: list[WatchedToken],
-    ) -> None:
+    ) -> bool:
         token0, token1, pair_addr = decode_pair_created_log(log)
         t0_lower, t1_lower = token0.lower(), token1.lower()
 
@@ -1192,7 +1198,7 @@ class Web3LiquidityMonitor:
             if t.is_active and t.token_address.lower() in (t0_lower, t1_lower)
         ]
         if not matched:
-            return
+            return True
 
         factory_addr = str(log.get("address") or "").lower()
         dex_name = next(
@@ -1202,6 +1208,7 @@ class Web3LiquidityMonitor:
         tx_hash = str(log.get("transactionHash") or "").lower()
         log_index = parse_hex_int(log.get("logIndex", 0))
         block_number = parse_hex_int(log.get("blockNumber", 0))
+        all_ok = True
 
         for tok in matched:
             # Update DB with newly created pair if token was waiting for a pair
@@ -1263,7 +1270,9 @@ class Web3LiquidityMonitor:
                 dexscreener_chain=chain.dexscreener_chain,
                 min_usd_threshold=tok.min_usd_threshold,
             )
-            await self._dispatch_liquidity_alert_safe(alert, tx_hash, log_index)
+            if not await self._dispatch_liquidity_alert_safe(alert, tx_hash, log_index):
+                all_ok = False
+        return all_ok
 
     async def _dispatch_liquidity_alert_safe(
         self, alert: LiquidityAlert, tx_hash: str, log_index: int
@@ -1337,7 +1346,7 @@ class Web3LiquidityMonitor:
         chain: ChainConfig,
         log: dict[str, Any],
         watched_tokens: list[WatchedToken],
-    ) -> None:
+    ) -> bool:
         pair_addr = normalize_address(str(log.get("address") or ZERO_ADDRESS))
         pair_lower = pair_addr.lower()
 
@@ -1347,12 +1356,13 @@ class Web3LiquidityMonitor:
             if t.is_active and t.pair_address and t.pair_address.lower() == pair_lower
         ]
         if not matched:
-            return
+            return True
 
         _, amount0, amount1 = decode_mint_log(log)
         tx_hash = str(log.get("transactionHash") or "").lower()
         log_index = parse_hex_int(log.get("logIndex", 0))
         block_number = parse_hex_int(log.get("blockNumber", 0))
+        all_ok = True
 
         for tok in matched:
             # Fast dedup pre-check before making extra RPC calls
@@ -1409,6 +1419,7 @@ class Web3LiquidityMonitor:
                             }
                         },
                     )
+                    all_ok = False
                     continue
 
             total_pool_usd, implied_tok_price = calculate_pool_liquidity_usd(
@@ -1479,7 +1490,9 @@ class Web3LiquidityMonitor:
                 dexscreener_chain=chain.dexscreener_chain,
                 min_usd_threshold=tok.min_usd_threshold,
             )
-            await self._dispatch_liquidity_alert_safe(alert, tx_hash, log_index)
+            if not await self._dispatch_liquidity_alert_safe(alert, tx_hash, log_index):
+                all_ok = False
+        return all_ok
 
     # -------------------------------------------------------------------------
     # Target Wallet / Contract Transfer & Native Balance Monitoring
@@ -1538,17 +1551,18 @@ class Web3LiquidityMonitor:
         chain: ChainConfig,
         log: dict[str, Any],
         watched_wallets: list[WatchedWallet],
-    ) -> None:
+    ) -> bool:
         """Evaluate an ERC-20 Transfer log for incoming increases & priority outgoing transfers.
 
         Strictly enforces each watched wallet's configured `target_tokens` filter for BOTH
-        incoming (`IN`) and outgoing (`OUT` / Priority Outgoing) events.
+        incoming (`IN`) and outgoing (`OUT` / Priority Outgoing) events. Returns False if any
+        qualifying wallet event was deferred for retry so the poller retains its block cursor.
         """
         token_addr = normalize_address(str(log.get("address") or ZERO_ADDRESS))
         token_lower = token_addr.lower()
         from_addr, to_addr, raw_val = decode_transfer_log(log)
         if raw_val <= 0:
-            return
+            return True
 
         from_lower = from_addr.lower()
         to_lower = to_addr.lower()
@@ -1570,7 +1584,7 @@ class Web3LiquidityMonitor:
                 matched.append((w, "OUT", to_addr))
 
         if not matched:
-            return
+            return True
 
         assets = await self.resolve_chain_assets(chain.key)
         asset = assets.get(token_lower)
@@ -1596,6 +1610,7 @@ class Web3LiquidityMonitor:
             price_usd = await self._price_engine.get_quote_token_price_usd(chain.key, token_addr)
         amount_usd = amount_human * price_usd if price_usd > 0 else Decimal("0")
         ts_iso = await self._get_block_timestamp_iso(chain.key, block_number)
+        all_ok = True
 
         for wallet, direction, counterparty in matched:
             event_key = f"{tx_hash}:{log_index}:{wallet.wallet_address.lower()}:{direction}"
@@ -1619,6 +1634,7 @@ class Web3LiquidityMonitor:
                         }
                     },
                 )
+                all_ok = False
                 continue
 
             is_prio_out = (
@@ -1673,7 +1689,9 @@ class Web3LiquidityMonitor:
                     block_timestamp=ts_iso,
                     explorer_url=chain.explorer_url,
                 )
-                await self._dispatch_wallet_alert_safe(alert, event_key)
+                if not await self._dispatch_wallet_alert_safe(alert, event_key):
+                    all_ok = False
+        return all_ok
 
     async def _check_wallet_native_balances(
         self,
@@ -1884,7 +1902,8 @@ class Web3LiquidityMonitor:
                 )
             else:
                 for log in in_res:
-                    await self._handle_wallet_transfer_log(chain, log, wallets)
+                    if not await self._handle_wallet_transfer_log(chain, log, wallets):
+                        poll_ok = False
 
             if isinstance(out_res, Exception):
                 poll_ok = False
@@ -1894,7 +1913,8 @@ class Web3LiquidityMonitor:
                 )
             else:
                 for log in out_res:
-                    await self._handle_wallet_transfer_log(chain, log, wallets)
+                    if not await self._handle_wallet_transfer_log(chain, log, wallets):
+                        poll_ok = False
 
         if poll_ok:
             active_ids = [w.id for w in wallets if w.id is not None]
@@ -2178,7 +2198,11 @@ class Web3LiquidityMonitor:
                         )
                 else:
                     chunk_logs = await pool.rpc_call("eth_getLogs", [log_filter])
-            return chunk_logs if isinstance(chunk_logs, list) else []
+            if not isinstance(chunk_logs, list):
+                raise RPCError(
+                    f"Malformed eth_getLogs response type ({type(chunk_logs).__name__}) on {chain.key}"
+                )
+            return chunk_logs
         except (RPCError, asyncio.TimeoutError) as exc:
             msg = "timeout" if isinstance(exc, asyncio.TimeoutError) else str(exc).lower()
             span = end_blk - start_blk
@@ -2347,14 +2371,14 @@ class Web3LiquidityMonitor:
                     res_quote_human = raw_to_human(raw_quote, info.quote_decimals)
 
                     prev_quote = self._last_known_quote_reserves.get(cache_key)
-                    self._last_known_quote_reserves[cache_key] = res_quote_human
-
                     if prev_quote is None or res_quote_human <= prev_quote:
+                        self._last_known_quote_reserves[cache_key] = res_quote_human
                         return
 
                     # Skip if a Mint event already covered this pair recently
                     last_mint_blk = self._recent_mint_blocks.get(cache_key, 0)
                     if latest_block - last_mint_blk <= 20:
+                        self._last_known_quote_reserves[cache_key] = res_quote_human
                         return
 
                     delta_quote = res_quote_human - prev_quote
@@ -2362,7 +2386,10 @@ class Web3LiquidityMonitor:
                         chain.key, info.quote_address
                     )
                     if quote_price <= 0:
+                        # Preserve prev_quote baseline so reserve jumps during transient price outages are NEVER lost
                         return
+
+                    self._last_known_quote_reserves[cache_key] = res_quote_human
 
                     # Only trigger fallback on substantial reserve increases (>= 15% and >= threshold)
                     pct_jump = (delta_quote / prev_quote) if prev_quote > 0 else Decimal("1")
@@ -2486,7 +2513,8 @@ class Web3LiquidityMonitor:
                 )
             else:
                 for log in pair_res:
-                    await self._process_log(chain, log, watched)
+                    if not await self._process_log(chain, log, watched):
+                        tokens_poll_ok = False
 
             if isinstance(mint_res, Exception):
                 tokens_poll_ok = False
@@ -2496,7 +2524,8 @@ class Web3LiquidityMonitor:
                 )
             else:
                 for log in mint_res:
-                    await self._process_log(chain, log, watched)
+                    if not await self._process_log(chain, log, watched):
+                        tokens_poll_ok = False
 
             if self._reserve_delta_fallback and pair_addrs:
                 await self._check_reserve_delta_fallback(chain, watched, safe_head)

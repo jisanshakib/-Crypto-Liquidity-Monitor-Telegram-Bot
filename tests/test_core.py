@@ -3294,6 +3294,419 @@ class TestAlertDeliveryResilience(unittest.IsolatedAsyncioTestCase):
             await bot._on_text(own_adm, None)  # type: ignore[arg-type]
             self.assertIn("Admin Role Management", own_adm.effective_message.replies[0][0])
 
+    async def test_notification_delivery_audit_fixes_cursor_fallback_and_toggle_isolation(self) -> None:
+        """Verify cursor retention on deferred alerts, reserve baseline preservation, HTML fallback, and queue toggle."""
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=1001,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+            public_notifications_enabled=True,
+        )
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=1001)
+        # Owner ran /start (also in bot_users) + public subscriber 7777
+        await db.upsert_bot_user(chat_id=1001, username="owner", first_name="Owner", is_active=True)
+        await db.upsert_bot_user(chat_id=7777, username="pub", first_name="Pub", is_active=True)
+        pe = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        w3 = Web3LiquidityMonitor(chains=settings.chains, db=db, price_engine=pe, alert_callback=_noop)
+        bot = TelegramAdminBot(
+            settings=settings, db=db, monitor=w3, watchdog=WatchdogSupervisor(db=db)
+        )
+
+        # 1. Startup refresh_admin_cache warms active subscribers & privileged chats are NOT tagged is_user_dm
+        await bot.refresh_admin_cache()
+        self.assertEqual(sorted(bot._cached_active_user_ids), [1001, 7777])
+        recs = await bot._build_broadcast_recipients(include_all_admins=True)
+        self.assertEqual(recs, [(1001, False), (7777, True)])
+
+        # 2. Buffered alert respects public_notifications_enabled toggled OFF BEFORE Telegram reconnects!
+        bot._app = None
+        alert = LiquidityAlert(
+            event_type="LIQUIDITY_ADDED",
+            chain="bsc",
+            chain_name="BNB Smart Chain",
+            token_address="0x1111111111111111111111111111111111111111",
+            token_symbol="RADAR",
+            token_name="Radar",
+            dex_name="PancakeSwap V2",
+            pair_address="0x2222222222222222222222222222222222222222",
+            quote_symbol="BNB",
+            added_quote_amount=Decimal("2"),
+            added_token_amount=Decimal("1000"),
+            added_usd=Decimal("1200"),
+            total_pool_usd=Decimal("5000"),
+            tx_hash="0x" + "1" * 64,
+            log_index=0,
+            block_number=100,
+            explorer_url="https://bscscan.com",
+            dexscreener_chain="bsc",
+        )
+        buffered = await bot.send_liquidity_alert(alert)
+        self.assertTrue(buffered)
+        self.assertEqual(bot._alert_queue.qsize(), 1)
+
+        # Admin turns Public Notifications OFF while alert is still buffered
+        await db.update_bot_config(public_notifications_enabled=False)
+        bot._cached_public_notifications_enabled = False
+
+        sent_records: list[tuple[int, Optional[str], str]] = []
+        reject_html_once = True
+
+        class _SmartFakeBot:
+            async def send_message(
+                self, *, chat_id: int, text: str, parse_mode: Optional[str] = None, **_kw: Any
+            ) -> None:
+                nonlocal reject_html_once
+                if reject_html_once and parse_mode == "HTML":
+                    reject_html_once = False
+                    raise Exception("BadRequest: Can't parse entities: unsupported start tag")
+                sent_records.append((chat_id, parse_mode, text))
+
+        class _FakeApp:
+            bot = _SmartFakeBot()
+
+        bot._app = _FakeApp()
+        worker = asyncio.create_task(bot._run_alert_queue_worker())
+        bot._queue_worker_task = worker
+        try:
+            await asyncio.wait_for(bot._alert_queue.join(), timeout=2.0)
+        finally:
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
+            bot._queue_worker_task = None
+
+        # Only Owner (1001) received it via plain-text fallback after HTML BadRequest; public 7777 was muted!
+        self.assertEqual(len(sent_records), 1)
+        self.assertEqual(sent_records[0][0], 1001)
+        self.assertIsNone(sent_records[0][1])
+        self.assertIn("RADAR", sent_records[0][2])
+
+        # 3. Permanent failure for ALL recipients with running queue worker MUST return False (no false positive!)
+        class _AlwaysForbiddenBot:
+            async def send_message(self, **_kw: Any) -> None:
+                raise Exception("Forbidden: bot was blocked by the user")
+
+        bot._app = type("_AppF", (), {"bot": _AlwaysForbiddenBot()})()
+        idle_worker = asyncio.create_task(asyncio.sleep(10.0))
+        bot._queue_worker_task = idle_worker
+        try:
+            ok_perm_fail = await bot.send_liquidity_alert(alert)
+            self.assertFalse(ok_perm_fail)
+        finally:
+            idle_worker.cancel()
+            try:
+                await idle_worker
+            except asyncio.CancelledError:
+                pass
+            bot._queue_worker_task = None
+
+        # 4. Block cursor is RETAINED when wallet alert delivery fails transiently, so next poll retries & succeeds!
+        w_addr = "0x3333333333333333333333333333333333333333"
+        other_addr = "0x4444444444444444444444444444444444444444"
+        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                id=None,
+                chain="bsc",
+                wallet_address=w_addr,
+                label="Treasury",
+                target_tokens=[usdt_bsc],
+                min_usd_threshold=100.0,
+                last_checked_block=500,
+            )
+        )
+        attempts = 0
+        delivered_wal: list[WalletAlert] = []
+
+        async def _flaky_wal_cb(wa: WalletAlert) -> bool:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return False  # Transient failure on first poll!
+            delivered_wal.append(wa)
+            return True
+
+        w3_retry = Web3LiquidityMonitor(
+            chains=settings.chains,
+            db=db,
+            price_engine=pe,
+            alert_callback=_noop,
+            wallet_alert_callback=_flaky_wal_cb,
+        )
+
+        async def _mock_get_logs(
+            _chain: Any, fb: int, tb: int, _addrs: list[str], topics: list[Any], **_kw: Any
+        ) -> list[dict[str, Any]]:
+            if topics[1] is None and fb <= 505 <= tb:
+                return [
+                    {
+                        "address": usdt_bsc,
+                        "topics": [
+                            TOPIC_TRANSFER,
+                            encode_topic_address(other_addr),
+                            encode_topic_address(w_addr),
+                        ],
+                        "data": "0x" + _encode_uint256(250 * 10**18),
+                        "transactionHash": "0x" + "9" * 64,
+                        "logIndex": "0x0",
+                        "blockNumber": hex(505),
+                    }
+                ]
+            return []
+
+        w3_retry._get_logs_adaptive = _mock_get_logs  # type: ignore[method-assign]
+        # Poll 1 at head=510: callback returns False -> cursor MUST stay at 500 (NOT advance to 510!)
+        await w3_retry.poll_wallets_once("bsc", latest_block=510)
+        self.assertEqual(len(delivered_wal), 0)
+        self.assertEqual(await db.get_chain_cursor("bsc", "wallets"), 0)
+        self.assertEqual((await db.list_watched_wallets(chain="bsc"))[0].last_checked_block, 500)
+
+        # Poll 2 at head=512: re-scans block 505 -> callback succeeds -> cursor advances to 512!
+        await w3_retry.poll_wallets_once("bsc", latest_block=512)
+        self.assertEqual(len(delivered_wal), 1)
+        self.assertEqual(await db.get_chain_cursor("bsc", "wallets"), 512)
+
+        # 5. Reserve-delta fallback preserves baseline during $0 price outage and alerts once price recovers!
+        pair_addr = "0x5555555555555555555555555555555555555555"
+        tok_addr = "0x6666666666666666666666666666666666666666"
+        liq_alerts: list[LiquidityAlert] = []
+
+        async def _cap_liq(la: LiquidityAlert) -> bool:
+            liq_alerts.append(la)
+            return True
+
+        w3_res = Web3LiquidityMonitor(
+            chains=settings.chains, db=db, price_engine=pe, alert_callback=_cap_liq
+        )
+        bsc = settings.chains["bsc"]
+        tok = WatchedToken(
+            id=1,
+            chain="bsc",
+            token_address=tok_addr,
+            symbol="JUMP",
+            name="Jump Token",
+            decimals=18,
+            pair_address=pair_addr,
+            dex_name="PancakeSwap V2",
+            min_usd_threshold=500.0,
+            is_active=True,
+        )
+        from types import SimpleNamespace
+
+        async def _mock_pair_info(*_a: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(
+                pair_address=pair_addr,
+                token0=tok_addr,
+                token1=bsc.wrapped_native,
+                watched_is_token0=True,
+                quote_address=bsc.wrapped_native,
+                quote_symbol="BNB",
+                quote_decimals=18,
+            )
+
+        reserves_seq = [
+            "0x" + _encode_uint256(1000 * 10**18) + _encode_uint256(10 * 10**18) + _encode_uint256(1),
+            "0x" + _encode_uint256(1000 * 10**18) + _encode_uint256(15 * 10**18) + _encode_uint256(2),
+            "0x" + _encode_uint256(1000 * 10**18) + _encode_uint256(15 * 10**18) + _encode_uint256(3),
+        ]
+        prices_seq = [Decimal("0"), Decimal("600")]
+
+        async def _mock_eth_call(*_a: Any, **_kw: Any) -> str:
+            return reserves_seq.pop(0)
+
+        async def _mock_quote_price(*_a: Any, **_kw: Any) -> Decimal:
+            return prices_seq.pop(0)
+
+        w3_res._get_pair_info = _mock_pair_info  # type: ignore[method-assign]
+        w3_res._eth_call = _mock_eth_call  # type: ignore[method-assign]
+        pe.get_quote_token_price_usd = _mock_quote_price  # type: ignore[method-assign]
+
+        await w3_res._check_reserve_delta_fallback(bsc, [tok], 1000)  # baseline = 10 BNB
+        await w3_res._check_reserve_delta_fallback(bsc, [tok], 1001)  # +5 BNB while price=$0 -> preserves 10 BNB!
+        self.assertEqual(len(liq_alerts), 0)
+        await w3_res._check_reserve_delta_fallback(bsc, [tok], 1002)  # price=$600 -> detects +5 BNB ($6000) jump!
+        self.assertEqual(len(liq_alerts), 1)
+        self.assertEqual(liq_alerts[0].event_type, "RESERVE_INCREASE")
+
+    async def test_dynamic_bottom_reply_keyboard_submenu_transitions_and_back_navigation(self) -> None:
+        """Verify entering sub-menus & settings dynamically updates the bottom ReplyKeyboardMarkup (no inline dump)."""
+        import bot.telegram_admin as tg_mod
+
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=-100555,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=-100555)
+        await db.add_bot_admin(user_id=1002, label="SubAdmin", added_by=1001)
+        saved_w = await db.upsert_watched_wallet(
+            WatchedWallet(
+                id=None,
+                chain="bsc",
+                wallet_address="0x3333333333333333333333333333333333333333",
+                label="Vault",
+                target_tokens=["ALL"],
+                min_usd_threshold=500.0,
+            )
+        )
+        pe = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        w3 = Web3LiquidityMonitor(chains=settings.chains, db=db, price_engine=pe, alert_callback=_noop)
+
+        class _StubNfxcf:
+            async def get_metrics(self) -> Any:
+                from bot.nfxcf_monitor import NfxcfMetrics
+
+                return NfxcfMetrics(unique_participants=2976, mint_events=2983)
+
+            async def get_daily_metrics(self) -> Any:
+                from bot.nfxcf_monitor import NfxcfDailyMetrics
+
+                return NfxcfDailyMetrics(dhaka_date="2026-12-10", overall=await self.get_metrics())
+
+        bot = TelegramAdminBot(
+            settings=settings,
+            db=db,
+            monitor=w3,
+            watchdog=WatchdogSupervisor(db=db),
+            nfxcf_monitor=_StubNfxcf(),
+        )
+        await bot.refresh_admin_cache()
+
+        class _ReplyBtn:
+            def __init__(self, text: str) -> None:
+                self.text = text
+
+        class _ReplyMarkup:
+            def __init__(
+                self,
+                keyboard: list[list[Any]],
+                *,
+                resize_keyboard: bool = False,
+                is_persistent: bool = False,
+            ) -> None:
+                self.keyboard = keyboard
+                self.resize_keyboard = resize_keyboard
+                self.is_persistent = is_persistent
+
+        class _InlineBtn:
+            def __init__(self, text: str, callback_data: str = "") -> None:
+                self.text = text
+                self.callback_data = callback_data
+
+        class _InlineMarkup:
+            def __init__(self, rows: list[list[Any]]) -> None:
+                self.inline_keyboard = rows
+
+        class _FakeMsg:
+            def __init__(self, text: str = "") -> None:
+                self.text = text
+                self.replies: list[tuple[str, Any]] = []
+
+            async def reply_text(self, text: str = "", reply_markup: Any = None, **_kw: Any) -> None:
+                self.replies.append((text, reply_markup))
+
+        def _upd(uid: int, text: str) -> Any:
+            return type(
+                "_U",
+                (),
+                {
+                    "effective_user": type("_Usr", (), {"id": uid, "username": f"u{uid}", "first_name": f"U{uid}"})(),
+                    "effective_chat": type("_Ch", (), {"id": uid, "type": "private"})(),
+                    "effective_message": _FakeMsg(text),
+                    "callback_query": None,
+                },
+            )()
+
+        def _labels(markup: Any) -> list[str]:
+            self.assertIsInstance(markup, _ReplyMarkup)
+            self.assertTrue(markup.resize_keyboard)
+            return [b.text for row in markup.keyboard for b in row]
+
+        with patch.object(tg_mod, "KeyboardButton", _ReplyBtn), patch.object(
+            tg_mod, "ReplyKeyboardMarkup", _ReplyMarkup
+        ), patch.object(tg_mod, "InlineKeyboardButton", _InlineBtn), patch.object(
+            tg_mod, "InlineKeyboardMarkup", _InlineMarkup
+        ):
+            # 1. Enter Settings -> bottom ReplyKeyboard updates dynamically to Settings grid
+            u1 = _upd(1001, tg_mod.BTN_SETTINGS_HUB)
+            await bot._on_text(u1, None)  # type: ignore[arg-type]
+            txt1, kb1 = u1.effective_message.replies[0]
+            self.assertIn("Bot &amp; Alert Settings", txt1)
+            lbl1 = _labels(kb1)
+            self.assertIn(tg_mod.BTN_PUBLIC_ON, lbl1)
+            self.assertIn(tg_mod.BTN_CHANNELS_PUBLIC, lbl1)
+            self.assertIn(tg_mod.BTN_MAIN_MENU, lbl1)
+
+            # 2. Tap Public: ON -> toggles DB to OFF & bottom keyboard dynamically flips to Public: OFF!
+            u2 = _upd(1001, tg_mod.BTN_PUBLIC_ON)
+            await bot._on_text(u2, None)  # type: ignore[arg-type]
+            self.assertFalse((await db.get_bot_config()).public_notifications_enabled)  # type: ignore[union-attr]
+            lbl2 = _labels(u2.effective_message.replies[0][1])
+            self.assertIn(tg_mod.BTN_PUBLIC_OFF, lbl2)
+
+            # 3. Enter Channels & Public sub-menu -> bottom keyboard shows Turn ON Public, Alert Chat ID, Back to Settings
+            u3 = _upd(1001, tg_mod.BTN_CHANNELS_PUBLIC)
+            await bot._on_text(u3, None)  # type: ignore[arg-type]
+            lbl3 = _labels(u3.effective_message.replies[0][1])
+            self.assertIn(tg_mod.BTN_TURN_ON_PUBLIC, lbl3)
+            self.assertIn(tg_mod.BTN_ALERT_CHAT_ID, lbl3)
+            self.assertIn(tg_mod.BTN_BACK_SETTINGS, lbl3)
+
+            # 4. Back to Settings -> returns to Settings bottom keyboard
+            u4 = _upd(1001, tg_mod.BTN_BACK_SETTINGS)
+            await bot._on_text(u4, None)  # type: ignore[arg-type]
+            self.assertIn(tg_mod.BTN_THRESHOLDS_PRIORITY, _labels(u4.effective_message.replies[0][1]))
+
+            # 5. Enter Target Wallets -> Wallet List -> Select Wallet -> Detail bottom keyboard!
+            u5 = _upd(1001, tg_mod.BTN_WALLETS_HUB)
+            await bot._on_text(u5, None)  # type: ignore[arg-type]
+            self.assertIn(tg_mod.BTN_WALLET_LIST, _labels(u5.effective_message.replies[0][1]))
+
+            u6 = _upd(1001, tg_mod.BTN_WALLET_LIST)
+            await bot._on_text(u6, None)  # type: ignore[arg-type]
+            w_labels = _labels(u6.effective_message.replies[0][1])
+            assert saved_w.id is not None
+            wallet_btn = next(l for l in w_labels if l.startswith(f"👛 #{saved_w.id} "))
+
+            u7 = _upd(1001, wallet_btn)
+            await bot._on_text(u7, None)  # type: ignore[arg-type]
+            det_labels = _labels(u7.effective_message.replies[0][1])
+            self.assertIn(tg_mod.BTN_ITEM_TOGGLE_PAUSE, det_labels)
+            self.assertIn(tg_mod.BTN_ITEM_PRIORITY_TOGGLE, det_labels)
+            self.assertIn(tg_mod.BTN_WALLET_LIST, det_labels)
+
+            # 6. Enter nFXCF Counter (Sub-Admin) -> bottom keyboard switches to nFXCF Bengali sub-menu!
+            u8 = _upd(1002, tg_mod.BTN_NFXCF_COUNTER)
+            await bot._on_text(u8, None)  # type: ignore[arg-type]
+            nf_labels = _labels(u8.effective_message.replies[0][1])
+            self.assertIn(tg_mod.BTN_NFXCF_TODAY, nf_labels)
+            self.assertIn(tg_mod.BTN_NFXCF_REWARD, nf_labels)
+            self.assertIn(tg_mod.BTN_MAIN_MENU, nf_labels)
+
+            # Public user is STILL blocked from nFXCF sub-menu bottom buttons
+            u_pub = _upd(7777, tg_mod.BTN_NFXCF_TODAY)
+            await bot._on_text(u_pub, None)  # type: ignore[arg-type]
+            self.assertIn("Access denied", u_pub.effective_message.replies[0][0])
+
+            # 7. Tap Main Menu -> bottom keyboard returns cleanly to top-level Main Menu!
+            u9 = _upd(1001, tg_mod.BTN_MAIN_MENU)
+            await bot._on_text(u9, None)  # type: ignore[arg-type]
+            home_labels = _labels(u9.effective_message.replies[0][1])
+            self.assertIn(tg_mod.BTN_TOKENS_HUB, home_labels)
+            self.assertIn(tg_mod.BTN_MANAGE_ADMINS, home_labels)
+
 
 if __name__ == "__main__":
     unittest.main()

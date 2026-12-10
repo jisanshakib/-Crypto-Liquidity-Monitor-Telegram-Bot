@@ -7,6 +7,7 @@ import html
 import itertools
 import logging
 import random
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Optional
@@ -88,6 +89,7 @@ WATCHLIST_PAGE_SIZE = 6
 BROADCAST_CONCURRENCY = 15
 
 # Canonical Bottom Reply Keyboard Button Labels (Single Source of Truth)
+# Top-Level Home Hub
 BTN_TOKENS_HUB = "💧 Liquidity & Tokens"
 BTN_WALLETS_HUB = "🎯 Target Wallets"
 BTN_SETTINGS_HUB = "⚙️ Alerts & Settings"
@@ -95,9 +97,64 @@ BTN_SYSTEM_HEALTH = "🩺 System Health"
 BTN_NFXCF_COUNTER = "📊 nFXCF Counter"
 BTN_MANAGE_ADMINS = "👑 Manage Admins"
 BTN_MAIN_MENU = "🏠 Main Menu"
+BTN_BACK = "⬅️ Back"
+BTN_CANCEL = "❌ Cancel"
+
+# Public User Bottom Buttons
 BTN_PUBLIC_PAUSE = "🔕 Pause Alerts"
 BTN_PUBLIC_RESUME = "🔔 Resume Alerts"
 BTN_PUBLIC_STATUS = "🔄 My Alert Status"
+
+# Liquidity & Tokens Sub-Menu Buttons
+BTN_ADD_TOKEN = "➕ Add Token"
+BTN_WATCHLIST = "📋 Watchlist"
+BTN_LIVE_LIQUIDITY = "📊 Live Liquidity"
+BTN_QUICK_CHECK = "🔎 Quick Check"
+BTN_BACK_TOKENS = "⬅️ Back to Tokens"
+
+# Target Wallets Sub-Menu Buttons
+BTN_ADD_WALLET = "👛 Add Wallet"
+BTN_WALLET_LIST = "📋 Wallet List"
+BTN_PRIORITY_SETTINGS = "🚨 Priority Settings"
+BTN_BACK_WALLETS = "⬅️ Back to Wallets"
+
+# Settings Sub-Menu Buttons
+BTN_PUBLIC_ON = "📣 Public: ON"
+BTN_PUBLIC_OFF = "🔕 Public: OFF"
+BTN_PRIORITY_ON = "🚨 Priority: ON"
+BTN_PRIORITY_OFF = "🔕 Priority: OFF"
+BTN_CHANNELS_PUBLIC = "📢 Channels & Public"
+BTN_THRESHOLDS_PRIORITY = "🎯 Thresholds & Priority"
+BTN_SEND_TEST_ALERT = "🧪 Send Test Alert"
+BTN_BACK_SETTINGS = "⬅️ Back to Settings"
+BTN_TURN_OFF_PUBLIC = "🔕 Turn OFF Public"
+BTN_TURN_ON_PUBLIC = "📣 Turn ON Public"
+BTN_ALERT_CHAT_ID = "📢 Alert Chat ID"
+BTN_USE_MY_DM = "📩 Use My DM"
+BTN_DEFAULT_MIN_USD = "💵 Default Min USD"
+BTN_PRIORITY_MIN_USD = "⚡ Priority Min USD"
+BTN_TURN_OFF_PRIORITY = "🔕 Turn OFF Priority"
+BTN_TURN_ON_PRIORITY = "🚨 Turn ON Priority"
+
+# Health, nFXCF & Admin Sub-Menu Buttons
+BTN_REFRESH_HEALTH = "🔄 Refresh Health"
+BTN_NFXCF_COUNT = "📊 nFXCF কাউন্ট"
+BTN_NFXCF_TODAY = "📅 nFXCF আজ"
+BTN_NFXCF_REWARD = "💰 nFXCF রিওয়ার্ড"
+BTN_NFXCF_REFRESH = "🔄 nFXCF রিফ্রেশ"
+BTN_NFXCF_HELP = "❓ nFXCF সাহায্য"
+BTN_ADD_ADMIN = "➕ Add Admin"
+BTN_REFRESH_ADMINS = "🔄 Refresh Admins"
+
+# Detail Screen Action Buttons (Context-Aware Token / Wallet)
+BTN_ITEM_TOGGLE_PAUSE = "⏸️ Pause Selected"
+BTN_ITEM_TOGGLE_RESUME = "▶️ Resume Selected"
+BTN_ITEM_EDIT_USD = "💵 Edit Min USD"
+BTN_ITEM_LIVE = "📊 Live Check Selected"
+BTN_ITEM_RESCAN = "🔄 Re-scan Pairs"
+BTN_ITEM_PRIORITY_TOGGLE = "🚨 Toggle Wallet Priority"
+BTN_ITEM_REMOVE = "🗑️ Remove Selected"
+BTN_ITEM_CONFIRM_REMOVE = "✅ Confirm Remove"
 BROADCAST_BATCH_SIZE = 20
 BROADCAST_PACING_SECONDS = 0.04
 SYNC_BROADCAST_THRESHOLD = 25
@@ -438,6 +495,11 @@ class TelegramAdminBot:
         self._app: Optional[Any] = None
         self._flows: dict[int, _AdminFlowState] = {}
         self._last_quick_checks: dict[int, tuple[str, str]] = {}
+        self._last_nfxcf_view: dict[int, str] = {}
+        self._active_token_id: dict[int, int] = {}
+        self._active_wallet_id: dict[int, int] = {}
+        self._active_settings_screen: dict[int, str] = {}
+        self._pending_remove: dict[int, tuple[str, int]] = {}
         self._delegated_admin_ids: set[int] = set()
         self._cached_primary_chat_id: int = int(settings.alert_chat_id)
         self._cached_public_notifications_enabled: bool = bool(
@@ -489,7 +551,7 @@ class TelegramAdminBot:
         return user_id is not None and int(user_id) == int(self._settings.admin_id)
 
     async def refresh_admin_cache(self) -> set[int]:
-        """Reload delegated admin IDs and core bot_config flags from Postgres into memory."""
+        """Reload delegated admin IDs, bot_config flags, and active subscriber cache into memory."""
         try:
             admins = await self._db.list_bot_admins()
             self._delegated_admin_ids = {int(a.user_id) for a in admins}
@@ -504,6 +566,11 @@ class TelegramAdminBot:
                 )
         except Exception as exc:
             logger.debug("Failed to warm bot_config cache", extra={"ctx": {"error": str(exc)}})
+        try:
+            users = await self._db.list_active_bot_users()
+            self._cached_active_user_ids = [int(u.chat_id) for u in users]
+        except Exception as exc:
+            logger.debug("Failed to warm bot_users cache", extra={"ctx": {"error": str(exc)}})
         return self._delegated_admin_ids
 
     async def is_admin(self, user_id: Optional[int]) -> bool:
@@ -534,6 +601,29 @@ class TelegramAdminBot:
     # -------------------------------------------------------------------------
     # Public Alert Dispatcher & Rate-Limited DM Broadcaster
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _strip_html_fallback(html_body: str, max_len: int = 4000) -> str:
+        """Convert HTML alert body into safe plain text when Telegram rejects HTML entities."""
+        plain = re.sub(r"<[^>]+>", "", html_body)
+        plain = html.unescape(plain).strip()
+        if len(plain) > max_len:
+            plain = plain[: max_len - 1].rstrip() + "…"
+        return plain or "Crypto Liquidity Alert"
+
+    @staticmethod
+    def _is_format_or_length_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(
+            needle in msg
+            for needle in (
+                "can't parse entities",
+                "cant parse entities",
+                "message is too long",
+                "unsupported start tag",
+                "unexpected end tag",
+            )
+        )
+
     async def _send_single_message_status(
         self,
         chat_id: int,
@@ -544,13 +634,19 @@ class TelegramAdminBot:
         """Deliver one HTML alert returning `'sent'`, `'permanent_error'`, or `'transient_error'`.
 
         Releases the broadcast semaphore BEFORE any `RetryAfter` or backoff sleep so rate-limited
-        recipients never cause head-of-line blocking, and bounds every `send_message` call with
-        a strict timeout so hung sockets can never deadlock the alert queue worker.
+        recipients never cause head-of-line blocking, bounds every `send_message` call with
+        a strict timeout, and falls back to stripped plain text on Telegram HTML parse/length errors.
         """
         if self._app is None:
             return "transient_error"
 
-        parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
+        parse_mode: Optional[Any] = ParseMode.HTML if ParseMode is not None else "HTML"
+        payload_text = html_body
+        if len(payload_text) > 4096:
+            payload_text = self._strip_html_fallback(html_body, max_len=4000)
+            parse_mode = None
+        used_plain_fallback = parse_mode is None
+
         max_attempts = 5
         transient_errors = 0
 
@@ -564,7 +660,7 @@ class TelegramAdminBot:
                     await asyncio.wait_for(
                         self._app.bot.send_message(
                             chat_id=chat_id,
-                            text=html_body,
+                            text=payload_text,
                             parse_mode=parse_mode,
                             disable_web_page_preview=True,
                         ),
@@ -591,6 +687,16 @@ class TelegramAdminBot:
                 wait_s = float(getattr(exc, "retry_after", 2.0))
                 sleep_after = min(max(0.05, wait_s), 15.0) + random.uniform(0.05, 0.25)
             except Exception as exc:
+                if not used_plain_fallback and self._is_format_or_length_error(exc):
+                    used_plain_fallback = True
+                    payload_text = self._strip_html_fallback(html_body, max_len=4000)
+                    parse_mode = None
+                    logger.warning(
+                        "Telegram rejected HTML formatting/length; retrying with plain-text fallback",
+                        extra={"ctx": {"chat_id": chat_id, "error": str(exc)[:140]}},
+                    )
+                    continue
+
                 if _is_permanent_delivery_error(exc):
                     if is_user_dm:
                         try:
@@ -684,7 +790,7 @@ class TelegramAdminBot:
         self._broadcast_tasks.add(task)
         task.add_done_callback(self._broadcast_tasks.discard)
 
-    async def _deliver_chunked_broadcast(
+    async def _deliver_chunked_broadcast_detailed(
         self,
         recipients: list[tuple[int, bool]],
         html_body: str,
@@ -693,15 +799,22 @@ class TelegramAdminBot:
         log_ctx: dict[str, Any],
         priority: int = PRIORITY_NORMAL,
         retry_round: int = 0,
-    ) -> int:
-        """Deliver an alert in controlled batches with isolation and non-blocking retry of transient failures."""
-        if not recipients:
-            return 0
+    ) -> tuple[int, bool]:
+        """Deliver an alert in batches; returns `(delivered_count, retry_scheduled)`."""
+        # Respect live public_notifications_enabled OFF state even for queued/retrying jobs
+        effective_recipients = [
+            (cid, is_dm)
+            for cid, is_dm in recipients
+            if (not is_dm) or self._cached_public_notifications_enabled
+        ]
+        if not effective_recipients:
+            return 0, False
+
         delivered = 0
         transient_failed: list[tuple[int, bool]] = []
 
-        for idx in range(0, len(recipients), BROADCAST_BATCH_SIZE):
-            batch = recipients[idx : idx + BROADCAST_BATCH_SIZE]
+        for idx in range(0, len(effective_recipients), BROADCAST_BATCH_SIZE):
+            batch = effective_recipients[idx : idx + BROADCAST_BATCH_SIZE]
             results = await asyncio.gather(
                 *[
                     self._send_single_message_status(cid, html_body, is_user_dm=is_dm)
@@ -715,6 +828,7 @@ class TelegramAdminBot:
                 elif res == "transient_error" or isinstance(res, Exception):
                     transient_failed.append((cid, is_dm))
 
+        retry_scheduled = False
         if (
             transient_failed
             and retry_round < MAX_QUEUE_RETRY_ROUNDS
@@ -739,6 +853,7 @@ class TelegramAdminBot:
                 log_ctx=log_ctx,
                 retry_round=retry_round + 1,
             )
+            retry_scheduled = True
 
         logger.info(
             log_event,
@@ -746,10 +861,31 @@ class TelegramAdminBot:
                 "ctx": {
                     **log_ctx,
                     "delivered": delivered,
-                    "targeted": len(recipients),
+                    "targeted": len(effective_recipients),
                     "transient_failed": len(transient_failed),
                 }
             },
+        )
+        return delivered, retry_scheduled
+
+    async def _deliver_chunked_broadcast(
+        self,
+        recipients: list[tuple[int, bool]],
+        html_body: str,
+        *,
+        log_event: str,
+        log_ctx: dict[str, Any],
+        priority: int = PRIORITY_NORMAL,
+        retry_round: int = 0,
+    ) -> int:
+        """Deliver an alert in controlled batches with isolation and non-blocking retry of transient failures."""
+        delivered, _ = await self._deliver_chunked_broadcast_detailed(
+            recipients,
+            html_body,
+            log_event=log_event,
+            log_ctx=log_ctx,
+            priority=priority,
+            retry_round=retry_round,
         )
         return delivered
 
@@ -886,17 +1022,14 @@ class TelegramAdminBot:
             return True
 
         if len(recipients) <= SYNC_BROADCAST_THRESHOLD:
-            delivered = await self._deliver_chunked_broadcast(
+            delivered, retry_scheduled = await self._deliver_chunked_broadcast_detailed(
                 recipients,
                 html_body,
                 log_event=log_event,
                 log_ctx=log_ctx,
                 priority=priority,
             )
-            if delivered > 0:
-                return True
-            # If queue worker is running and retries were scheduled, report queued=True
-            return bool(self._queue_worker_task is not None and not self._queue_worker_task.done())
+            return delivered > 0 or retry_scheduled
 
         primary_recipient = recipients[0]
         remaining = list(recipients[1:])
@@ -970,16 +1103,22 @@ class TelegramAdminBot:
 
         user_dm_ids = set(active_user_ids)
         target_ids: list[int] = [primary_chat_id]
+        privileged_ids: set[int] = {primary_chat_id}
 
         if include_all_admins:
-            target_ids.append(int(self._settings.admin_id))
+            owner_cid = int(self._settings.admin_id)
+            target_ids.append(owner_cid)
+            privileged_ids.add(owner_cid)
             try:
                 admins = await self._db.list_bot_admins()
                 admin_ids = [int(a.user_id) for a in admins]
                 self._delegated_admin_ids = set(admin_ids)
                 target_ids.extend(admin_ids)
+                privileged_ids.update(admin_ids)
             except Exception as exc:
-                target_ids.extend(sorted(self._delegated_admin_ids))
+                cached_admins = sorted(self._delegated_admin_ids)
+                target_ids.extend(cached_admins)
+                privileged_ids.update(cached_admins)
                 logger.warning(
                     "Failed to load bot_admins for priority alert; using cached admins",
                     extra={"ctx": {"error": str(exc)[:120]}},
@@ -988,7 +1127,7 @@ class TelegramAdminBot:
         if public_enabled:
             target_ids.extend(active_user_ids)
         ordered_unique = list(dict.fromkeys(target_ids))
-        return [(cid, cid in user_dm_ids) for cid in ordered_unique]
+        return [(cid, cid in user_dm_ids and cid not in privileged_ids) for cid in ordered_unique]
 
     async def send_liquidity_alert(self, alert: LiquidityAlert) -> bool:
         """Broadcast a formatted liquidity alert to `alert_chat_id` and all opted-in `bot_users`."""
@@ -1132,40 +1271,172 @@ class TelegramAdminBot:
         step = max(1, int(cols))
         return [buttons[i : i + step] for i in range(0, len(buttons), step)]
 
-    def _admin_reply_keyboard(self, *, is_owner: bool) -> Any:
-        """Persistent docked bottom Reply Keyboard for Owner & Delegated Admins."""
+    def _make_reply_kb(self, rows: list[list[str]]) -> Any:
+        """Build a docked persistent bottom ReplyKeyboardMarkup from string rows."""
         if ReplyKeyboardMarkup is None:
             return None
         mk_btn = KeyboardButton if KeyboardButton is not None else (lambda label: label)
-        rows: list[list[Any]] = [
-            [mk_btn(BTN_TOKENS_HUB), mk_btn(BTN_WALLETS_HUB)],
-            [mk_btn(BTN_SETTINGS_HUB), mk_btn(BTN_SYSTEM_HEALTH)],
-        ]
-        admin_tools_row: list[Any] = []
-        if self._nfxcf_monitor is not None:
-            admin_tools_row.append(mk_btn(BTN_NFXCF_COUNTER))
-        if is_owner:
-            admin_tools_row.append(mk_btn(BTN_MANAGE_ADMINS))
-        if admin_tools_row:
-            rows.append(admin_tools_row)
+        kb_rows = [[mk_btn(label) for label in row if label] for row in rows if row]
         return ReplyKeyboardMarkup(
-            rows,
+            kb_rows,
             resize_keyboard=True,
             is_persistent=True,
         )
 
+    def _admin_reply_keyboard(self, *, is_owner: bool) -> Any:
+        """Persistent docked bottom Reply Keyboard for Owner & Delegated Admins (Main Menu)."""
+        rows: list[list[str]] = [
+            [BTN_TOKENS_HUB, BTN_WALLETS_HUB],
+            [BTN_SETTINGS_HUB, BTN_SYSTEM_HEALTH],
+        ]
+        admin_tools_row: list[str] = []
+        if self._nfxcf_monitor is not None:
+            admin_tools_row.append(BTN_NFXCF_COUNTER)
+        if is_owner:
+            admin_tools_row.append(BTN_MANAGE_ADMINS)
+        if admin_tools_row:
+            rows.append(admin_tools_row)
+        return self._make_reply_kb(rows)
+
     def _public_reply_keyboard(self, *, is_active: bool) -> Any:
         """Persistent docked bottom Reply Keyboard for regular public DM subscribers."""
-        if ReplyKeyboardMarkup is None:
-            return None
-        mk_btn = KeyboardButton if KeyboardButton is not None else (lambda label: label)
         toggle_label = BTN_PUBLIC_PAUSE if is_active else BTN_PUBLIC_RESUME
-        rows = [[mk_btn(toggle_label), mk_btn(BTN_PUBLIC_STATUS)]]
-        return ReplyKeyboardMarkup(
-            rows,
-            resize_keyboard=True,
-            is_persistent=True,
+        return self._make_reply_kb([[toggle_label, BTN_PUBLIC_STATUS]])
+
+    def _tokens_hub_reply_keyboard(self) -> Any:
+        return self._make_reply_kb(
+            [
+                [BTN_ADD_TOKEN, BTN_WATCHLIST],
+                [BTN_LIVE_LIQUIDITY, BTN_QUICK_CHECK],
+                [BTN_MAIN_MENU],
+            ]
         )
+
+    def _wallets_hub_reply_keyboard(self) -> Any:
+        return self._make_reply_kb(
+            [
+                [BTN_ADD_WALLET, BTN_WALLET_LIST],
+                [BTN_PRIORITY_SETTINGS, BTN_MAIN_MENU],
+            ]
+        )
+
+    def _settings_reply_keyboard(self, cfg: BotConfig) -> Any:
+        pub_btn = BTN_PUBLIC_ON if cfg.public_notifications_enabled else BTN_PUBLIC_OFF
+        prio_btn = BTN_PRIORITY_ON if cfg.priority_outgoing_enabled else BTN_PRIORITY_OFF
+        return self._make_reply_kb(
+            [
+                [pub_btn, prio_btn],
+                [BTN_CHANNELS_PUBLIC, BTN_THRESHOLDS_PRIORITY],
+                [BTN_SEND_TEST_ALERT, BTN_MAIN_MENU],
+            ]
+        )
+
+    def _public_settings_reply_keyboard(self, cfg: BotConfig) -> Any:
+        pub_btn = BTN_TURN_OFF_PUBLIC if cfg.public_notifications_enabled else BTN_TURN_ON_PUBLIC
+        return self._make_reply_kb(
+            [
+                [pub_btn, BTN_ALERT_CHAT_ID],
+                [BTN_SEND_TEST_ALERT, BTN_BACK_SETTINGS],
+                [BTN_MAIN_MENU],
+            ]
+        )
+
+    def _alert_thresholds_reply_keyboard(self, cfg: BotConfig) -> Any:
+        prio_btn = BTN_TURN_OFF_PRIORITY if cfg.priority_outgoing_enabled else BTN_TURN_ON_PRIORITY
+        return self._make_reply_kb(
+            [
+                [BTN_DEFAULT_MIN_USD, BTN_PRIORITY_MIN_USD],
+                [prio_btn, BTN_BACK_SETTINGS],
+                [BTN_MAIN_MENU],
+            ]
+        )
+
+    def _health_reply_keyboard(self) -> Any:
+        return self._make_reply_kb([[BTN_REFRESH_HEALTH, BTN_MAIN_MENU]])
+
+    def _nfxcf_reply_keyboard(self) -> Any:
+        return self._make_reply_kb(
+            [
+                [BTN_NFXCF_COUNT, BTN_NFXCF_TODAY, BTN_NFXCF_REWARD],
+                [BTN_NFXCF_REFRESH, BTN_NFXCF_HELP],
+                [BTN_MAIN_MENU],
+            ]
+        )
+
+    def _admins_reply_keyboard(self, admins: list[Any]) -> Any:
+        rows: list[list[str]] = [[BTN_ADD_ADMIN, BTN_REFRESH_ADMINS]]
+        revoke_labels = [f"🗑️ Revoke {adm.user_id}" for adm in admins[:10]]
+        if revoke_labels:
+            rows.extend(self._chunk_buttons(revoke_labels, cols=2))
+        rows.append([BTN_MAIN_MENU])
+        return self._make_reply_kb(rows)
+
+    def _chain_reply_keyboard(self, *, back_label: str) -> Any:
+        chain_labels = [f"⛓️ {chain.name}" for chain in self._settings.chains.values()]
+        rows = self._chunk_buttons(chain_labels, cols=2)
+        rows.append([back_label, BTN_MAIN_MENU])
+        return self._make_reply_kb(rows)
+
+    def _watchlist_reply_keyboard(self, tokens: list[WatchedToken]) -> Any:
+        rows: list[list[str]] = []
+        tok_labels = [
+            f"🪙 #{tok.id} {tok.symbol} ({tok.chain.upper()})"
+            for tok in tokens[:12]
+            if tok.id is not None
+        ]
+        if tok_labels:
+            rows.extend(self._chunk_buttons(tok_labels, cols=2))
+        rows.append([BTN_ADD_TOKEN, BTN_BACK_TOKENS])
+        rows.append([BTN_MAIN_MENU])
+        return self._make_reply_kb(rows)
+
+    def _token_detail_reply_keyboard(self, tok: WatchedToken) -> Any:
+        toggle_btn = BTN_ITEM_TOGGLE_PAUSE if tok.is_active else BTN_ITEM_TOGGLE_RESUME
+        return self._make_reply_kb(
+            [
+                [toggle_btn, BTN_ITEM_EDIT_USD],
+                [BTN_ITEM_LIVE, BTN_ITEM_RESCAN],
+                [BTN_ITEM_REMOVE, BTN_WATCHLIST],
+                [BTN_MAIN_MENU],
+            ]
+        )
+
+    def _wallet_list_reply_keyboard(self, wallets: list[WatchedWallet]) -> Any:
+        rows: list[list[str]] = []
+        wal_labels = [
+            f"👛 #{w.id} {(w.label or short_addr(w.wallet_address))[:14]} ({w.chain.upper()})"
+            for w in wallets[:12]
+            if w.id is not None
+        ]
+        if wal_labels:
+            rows.extend(self._chunk_buttons(wal_labels, cols=2))
+        rows.append([BTN_ADD_WALLET, BTN_BACK_WALLETS])
+        rows.append([BTN_MAIN_MENU])
+        return self._make_reply_kb(rows)
+
+    def _wallet_detail_reply_keyboard(self, w: WatchedWallet) -> Any:
+        toggle_btn = BTN_ITEM_TOGGLE_PAUSE if w.is_active else BTN_ITEM_TOGGLE_RESUME
+        return self._make_reply_kb(
+            [
+                [toggle_btn, BTN_ITEM_EDIT_USD],
+                [BTN_ITEM_PRIORITY_TOGGLE, BTN_ITEM_REMOVE],
+                [BTN_WALLET_LIST, BTN_MAIN_MENU],
+            ]
+        )
+
+    def _prompt_reply_keyboard(
+        self,
+        *,
+        presets: Optional[list[str]] = None,
+        extra_top: Optional[list[str]] = None,
+    ) -> Any:
+        rows: list[list[str]] = []
+        if extra_top:
+            rows.append(extra_top)
+        if presets:
+            rows.extend(self._chunk_buttons(presets, cols=2))
+        rows.append([BTN_CANCEL, BTN_MAIN_MENU])
+        return self._make_reply_kb(rows)
 
     def _main_menu_keyboard(self, *, is_owner: bool) -> Any:
         rows: list[list[Any]] = [
@@ -1461,25 +1732,31 @@ class TelegramAdminBot:
     async def _cmd_live(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._deny_if_not_admin(update):
             return
+        if update.effective_message is None:
+            return
         uid = int(update.effective_user.id)
         self._flows.pop(uid, None)
-        msg = await update.effective_message.reply_text("⏳ Fetching live on-chain liquidity…")
-        text, kb = await self._build_live_all_view()
-        await msg.edit_text(
+        parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
+        await update.effective_message.reply_text("⏳ Fetching live on-chain liquidity…")
+        text, _ = await self._build_live_all_view()
+        await update.effective_message.reply_text(
             text=text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
+            parse_mode=parse_mode,
+            reply_markup=self._tokens_hub_reply_keyboard(),
             disable_web_page_preview=True,
         )
 
     async def _cmd_health(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._deny_if_not_admin(update):
             return
-        text, kb = await self._build_health_view()
+        if update.effective_message is None:
+            return
+        text, _ = await self._build_health_view()
         await update.effective_message.reply_text(
             text=text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb,
+            parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
+            reply_markup=self._health_reply_keyboard(),
+            disable_web_page_preview=True,
         )
 
     async def _cmd_public_notifications(
@@ -1552,19 +1829,9 @@ class TelegramAdminBot:
             "• When <b>OFF</b>, public users do not receive alerts (admin & primary alert chat remain active).\n\n"
             "Usage: <code>/public on</code> · <code>/public off</code> · <code>/public toggle</code>"
         )
-        kb = None
-        if InlineKeyboardButton is not None and InlineKeyboardMarkup is not None:
-            btn_label = (
-                "🔕 Turn OFF Public Notifications"
-                if new_state
-                else "📣 Turn ON Public Notifications"
-            )
-            kb = InlineKeyboardMarkup(
-                [
-                    [InlineKeyboardButton(btn_label, callback_data="set:pub_toggle")],
-                    [InlineKeyboardButton("⚙️ Bot & Alert Settings", callback_data="menu:settings")],
-                ]
-            )
+        cfg_eff = await self._load_effective_bot_config()
+        cfg_eff.public_notifications_enabled = new_state
+        kb = self._public_settings_reply_keyboard(cfg_eff)
         await update.effective_message.reply_text(
             text=text,
             parse_mode=parse_mode,
@@ -1609,11 +1876,13 @@ class TelegramAdminBot:
             return
         if update.effective_message is None:
             return
-        text, kb = await self._render_nfxcf_view("count")
+        if update.effective_user is not None:
+            self._last_nfxcf_view[int(update.effective_user.id)] = "count"
+        text, _ = await self._render_nfxcf_view("count")
         await update.effective_message.reply_text(
             text=text,
             parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
-            reply_markup=kb,
+            reply_markup=self._nfxcf_reply_keyboard(),
             disable_web_page_preview=True,
         )
 
@@ -1622,11 +1891,13 @@ class TelegramAdminBot:
             return
         if update.effective_message is None:
             return
-        text, kb = await self._render_nfxcf_view("today")
+        if update.effective_user is not None:
+            self._last_nfxcf_view[int(update.effective_user.id)] = "today"
+        text, _ = await self._render_nfxcf_view("today")
         await update.effective_message.reply_text(
             text=text,
             parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
-            reply_markup=kb,
+            reply_markup=self._nfxcf_reply_keyboard(),
             disable_web_page_preview=True,
         )
 
@@ -1635,11 +1906,13 @@ class TelegramAdminBot:
             return
         if update.effective_message is None:
             return
-        text, kb = await self._render_nfxcf_view("reward")
+        if update.effective_user is not None:
+            self._last_nfxcf_view[int(update.effective_user.id)] = "reward"
+        text, _ = await self._render_nfxcf_view("reward")
         await update.effective_message.reply_text(
             text=text,
             parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
-            reply_markup=kb,
+            reply_markup=self._nfxcf_reply_keyboard(),
             disable_web_page_preview=True,
         )
 
@@ -1648,11 +1921,13 @@ class TelegramAdminBot:
             return
         if update.effective_message is None:
             return
-        text, kb = await self._render_nfxcf_view("help")
+        if update.effective_user is not None:
+            self._last_nfxcf_view[int(update.effective_user.id)] = "help"
+        text, _ = await self._render_nfxcf_view("help")
         await update.effective_message.reply_text(
             text=text,
             parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
-            reply_markup=kb,
+            reply_markup=self._nfxcf_reply_keyboard(),
             disable_web_page_preview=True,
         )
 
@@ -3026,13 +3301,27 @@ class TelegramAdminBot:
             return
 
     # -------------------------------------------------------------------------
-    # Bottom Reply Keyboard Router & Free-Text Input Handler
+    # Dynamic Bottom Reply Keyboard Router & Free-Text Input Handler
     # -------------------------------------------------------------------------
-    async def _handle_reply_keyboard_button(self, update: Any, text: str) -> bool:
-        """Route bottom ReplyKeyboardMarkup button presses cleanly with strict role checks."""
-        if update.effective_message is None:
-            return False
+    async def _send_reply_screen(
+        self,
+        message: Any,
+        text: str,
+        reply_kb: Any,
+    ) -> None:
         parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
+        await message.reply_text(
+            text=text,
+            parse_mode=parse_mode,
+            reply_markup=reply_kb,
+            disable_web_page_preview=True,
+        )
+
+    async def _handle_reply_keyboard_button(self, update: Any, text: str) -> bool:
+        """Route all bottom ReplyKeyboardMarkup menus, sub-menus, and actions dynamically."""
+        msg = update.effective_message
+        if msg is None:
+            return False
         user = update.effective_user
         uid = int(user.id) if user is not None else None
 
@@ -3043,12 +3332,7 @@ class TelegramAdminBot:
                 await self._register_dm_subscriber(update, is_active=False)
             first_name = getattr(user, "first_name", None) if user else None
             msg_text = await self._render_public_user_text(first_name, is_active=False)
-            await update.effective_message.reply_text(
-                text=msg_text,
-                parse_mode=parse_mode,
-                reply_markup=self._public_reply_keyboard(is_active=False),
-                disable_web_page_preview=True,
-            )
+            await self._send_reply_screen(msg, msg_text, self._public_reply_keyboard(is_active=False))
             return True
 
         if text in (BTN_PUBLIC_RESUME, "🔔 Resume Liquidity Alerts"):
@@ -3057,12 +3341,7 @@ class TelegramAdminBot:
                 await self._register_dm_subscriber(update, is_active=True)
             first_name = getattr(user, "first_name", None) if user else None
             msg_text = await self._render_public_user_text(first_name, is_active=True)
-            await update.effective_message.reply_text(
-                text=msg_text,
-                parse_mode=parse_mode,
-                reply_markup=self._public_reply_keyboard(is_active=True),
-                disable_web_page_preview=True,
-            )
+            await self._send_reply_screen(msg, msg_text, self._public_reply_keyboard(is_active=True))
             return True
 
         if text in (BTN_PUBLIC_STATUS, "🔄 Refresh Status"):
@@ -3077,76 +3356,568 @@ class TelegramAdminBot:
                     pass
             first_name = getattr(user, "first_name", None) if user else None
             msg_text = await self._render_public_user_text(first_name, is_active=is_active)
-            await update.effective_message.reply_text(
-                text=msg_text,
-                parse_mode=parse_mode,
-                reply_markup=self._public_reply_keyboard(is_active=is_active),
-                disable_web_page_preview=True,
-            )
+            await self._send_reply_screen(msg, msg_text, self._public_reply_keyboard(is_active=is_active))
             return True
 
-        # 2. Owner-only bottom button
-        if text == BTN_MANAGE_ADMINS:
+        # 2. Owner-only bottom buttons (Manage Admins sub-menu)
+        if text in (BTN_MANAGE_ADMINS, BTN_REFRESH_ADMINS, BTN_ADD_ADMIN) or text.startswith("🗑️ Revoke "):
             if await self._deny_if_not_owner(update):
                 return True
-            if uid is not None:
-                self._flows.pop(uid, None)
-            view_text, kb = await self._build_admin_management_view()
-            await update.effective_message.reply_text(
-                text=view_text,
-                parse_mode=parse_mode,
-                reply_markup=kb,
-                disable_web_page_preview=True,
-            )
+            assert uid is not None
+            self._flows.pop(uid, None)
+            self._pending_remove.pop(uid, None)
+
+            if text == BTN_ADD_ADMIN:
+                self._flows[uid] = _AdminFlowState(mode="add_admin")
+                await self._send_reply_screen(
+                    msg,
+                    "➕ <b>Add New Admin (Owner Only)</b>\n\n"
+                    "Send the Telegram User ID (and optional label) in chat:\n"
+                    "• <code>123456789</code>\n"
+                    "• <code>123456789 Alice</code>",
+                    self._prompt_reply_keyboard(),
+                )
+                return True
+
+            if text.startswith("🗑️ Revoke "):
+                raw_target = text[len("🗑️ Revoke ") :].strip()
+                if raw_target.isdigit():
+                    target_uid = int(raw_target)
+                    if not self.is_owner(target_uid):
+                        await self._db.remove_bot_admin(target_uid)
+                        self._flows.pop(target_uid, None)
+                        await self.refresh_admin_cache()
+                admins = await self._db.list_bot_admins()
+                view_text, _ = await self._build_admin_management_view()
+                await self._send_reply_screen(msg, view_text, self._admins_reply_keyboard(admins))
+                return True
+
+            admins = await self._db.list_bot_admins()
+            view_text, _ = await self._build_admin_management_view()
+            await self._send_reply_screen(msg, view_text, self._admins_reply_keyboard(admins))
             return True
 
-        # 3. Admin-only (Owner + Delegated Sub-Admin) bottom navigation buttons
-        admin_button_views = {
-            BTN_TOKENS_HUB: "tokens",
-            BTN_WALLETS_HUB: "wallets",
-            BTN_SETTINGS_HUB: "settings",
-            BTN_SYSTEM_HEALTH: "health",
-            BTN_NFXCF_COUNTER: "nfxcf",
-            BTN_MAIN_MENU: "home",
+        # 3. Check if text matches any Admin-only bottom menu, sub-menu, or dynamic selection
+        admin_exact_buttons = {
+            BTN_MAIN_MENU,
+            "⬅️ Main Menu",
+            BTN_CANCEL,
+            BTN_BACK,
+            BTN_TOKENS_HUB,
+            BTN_BACK_TOKENS,
+            BTN_WALLETS_HUB,
+            BTN_BACK_WALLETS,
+            BTN_SETTINGS_HUB,
+            BTN_BACK_SETTINGS,
+            BTN_SYSTEM_HEALTH,
+            BTN_REFRESH_HEALTH,
+            BTN_NFXCF_COUNTER,
+            BTN_NFXCF_COUNT,
+            BTN_NFXCF_TODAY,
+            BTN_NFXCF_REWARD,
+            BTN_NFXCF_REFRESH,
+            BTN_NFXCF_HELP,
+            BTN_ADD_TOKEN,
+            BTN_WATCHLIST,
+            BTN_LIVE_LIQUIDITY,
+            BTN_QUICK_CHECK,
+            BTN_ADD_WALLET,
+            BTN_WALLET_LIST,
+            BTN_PRIORITY_SETTINGS,
+            BTN_PUBLIC_ON,
+            BTN_PUBLIC_OFF,
+            BTN_TURN_OFF_PUBLIC,
+            BTN_TURN_ON_PUBLIC,
+            BTN_PRIORITY_ON,
+            BTN_PRIORITY_OFF,
+            BTN_TURN_OFF_PRIORITY,
+            BTN_TURN_ON_PRIORITY,
+            BTN_CHANNELS_PUBLIC,
+            BTN_THRESHOLDS_PRIORITY,
+            BTN_SEND_TEST_ALERT,
+            BTN_ALERT_CHAT_ID,
+            BTN_USE_MY_DM,
+            BTN_DEFAULT_MIN_USD,
+            BTN_PRIORITY_MIN_USD,
+            BTN_ITEM_TOGGLE_PAUSE,
+            BTN_ITEM_TOGGLE_RESUME,
+            BTN_ITEM_EDIT_USD,
+            BTN_ITEM_LIVE,
+            BTN_ITEM_RESCAN,
+            BTN_ITEM_PRIORITY_TOGGLE,
+            BTN_ITEM_REMOVE,
+            BTN_ITEM_CONFIRM_REMOVE,
         }
-        target_view = admin_button_views.get(text)
-        if target_view is None:
+        is_chain_tap = text.startswith("⛓️ ")
+        is_token_tap = text.startswith("🪙 #")
+        is_wallet_tap = text.startswith("👛 #")
+
+        if text not in admin_exact_buttons and not (is_chain_tap or is_token_tap or is_wallet_tap):
             return False
 
         if await self._deny_if_not_admin(update):
             return True
         assert uid is not None
-        self._flows.pop(uid, None)
+        owner = self.is_owner(uid)
 
-        if target_view == "home":
-            owner = self.is_owner(uid)
-            view_text = await self._render_main_menu_text(is_owner=owner)
-            await update.effective_message.reply_text(
-                text=view_text,
-                parse_mode=parse_mode,
-                reply_markup=self._admin_reply_keyboard(is_owner=owner),
-                disable_web_page_preview=True,
+        # Handle active chain-picker selection from bottom Reply Keyboard
+        if is_chain_tap:
+            flow = self._flows.get(uid)
+            if flow is None or flow.mode not in ("rk_add_chain", "rk_quick_chain", "rk_wadd_chain"):
+                return False
+            chosen_name = text[len("⛓️ ") :].strip().lower()
+            matched_chain_key = next(
+                (ck for ck, c in self._settings.chains.items() if c.name.lower() == chosen_name),
+                None,
+            )
+            if matched_chain_key is None:
+                return False
+            chain = self._settings.chains[matched_chain_key]
+            if flow.mode == "rk_add_chain":
+                self._flows[uid] = _AdminFlowState(mode="add_addr", chain=matched_chain_key)
+                await self._send_reply_screen(
+                    msg,
+                    f"➕ <b>Add Token ({esc(chain.name)})</b>\n\n"
+                    "Step 2/3: Send the <b>token contract address</b> (<code>0x...</code>) in chat now:",
+                    self._prompt_reply_keyboard(),
+                )
+                return True
+            if flow.mode == "rk_quick_chain":
+                self._flows[uid] = _AdminFlowState(mode="quick_addr", chain=matched_chain_key)
+                await self._send_reply_screen(
+                    msg,
+                    f"🔎 <b>Quick Live Check ({esc(chain.name)})</b>\n\n"
+                    "Paste any token contract address (<code>0x...</code>) to inspect its live liquidity:",
+                    self._prompt_reply_keyboard(),
+                )
+                return True
+            self._flows[uid] = _AdminFlowState(mode="wadd_addr", chain=matched_chain_key)
+            await self._send_reply_screen(
+                msg,
+                f"👛 <b>Add Target Wallet ({esc(chain.name)})</b>\n\n"
+                "Step 2/4: Send the <b>wallet or contract address</b> (and optional label) in chat:\n"
+                "• <code>0x1234...abcd</code>\n"
+                "• <code>0x1234...abcd Treasury Wallet</code>",
+                self._prompt_reply_keyboard(),
             )
             return True
 
-        if target_view == "tokens":
-            view_text, kb = await self._build_tokens_hub_view()
-        elif target_view == "wallets":
-            view_text, kb = await self._build_wallets_hub_view()
-        elif target_view == "settings":
-            view_text, kb = await self._build_settings_view()
-        elif target_view == "health":
-            view_text, kb = await self._build_health_view()
-        else:
-            view_text, kb = await self._render_nfxcf_view("count")
+        # Handle "📩 Use My DM" during set_alert_chat flow
+        if text == BTN_USE_MY_DM:
+            self._flows.pop(uid, None)
+            await self._db.update_bot_config(alert_chat_id=uid)
+            self._cached_primary_chat_id = uid
+            cfg = await self._load_effective_bot_config()
+            view_text, _ = await self._build_public_settings_view()
+            await self._send_reply_screen(
+                msg,
+                f"✅ Primary Alert Chat set to your DM (<code>{uid}</code>).\n\n{view_text}",
+                self._public_settings_reply_keyboard(cfg),
+            )
+            return True
 
-        await update.effective_message.reply_text(
-            text=view_text,
-            parse_mode=parse_mode,
-            reply_markup=kb,
-            disable_web_page_preview=True,
-        )
-        return True
+        # Home / Cancel / Back navigation
+        if text in (BTN_MAIN_MENU, "⬅️ Main Menu", BTN_CANCEL, BTN_BACK):
+            self._flows.pop(uid, None)
+            self._pending_remove.pop(uid, None)
+            view_text = await self._render_main_menu_text(is_owner=owner)
+            await self._send_reply_screen(msg, view_text, self._admin_reply_keyboard(is_owner=owner))
+            return True
+
+        # Clear any active text flow before switching screens/actions
+        self._flows.pop(uid, None)
+
+        # Tokens Hub & Token Actions
+        if text in (BTN_TOKENS_HUB, BTN_BACK_TOKENS):
+            self._active_token_id.pop(uid, None)
+            self._pending_remove.pop(uid, None)
+            view_text, _ = await self._build_tokens_hub_view()
+            await self._send_reply_screen(msg, view_text, self._tokens_hub_reply_keyboard())
+            return True
+
+        if text == BTN_ADD_TOKEN:
+            self._flows[uid] = _AdminFlowState(mode="rk_add_chain")
+            await self._send_reply_screen(
+                msg,
+                "➕ <b>Add Token to Watchlist</b>\n\nStep 1/3: Select the blockchain network below:",
+                self._chain_reply_keyboard(back_label=BTN_BACK_TOKENS),
+            )
+            return True
+
+        if text == BTN_QUICK_CHECK:
+            self._flows[uid] = _AdminFlowState(mode="rk_quick_chain")
+            await self._send_reply_screen(
+                msg,
+                "🔎 <b>Quick Single-Token Live Liquidity Check</b>\n\nSelect the chain below:",
+                self._chain_reply_keyboard(back_label=BTN_BACK_TOKENS),
+            )
+            return True
+
+        if text == BTN_WATCHLIST:
+            self._active_token_id.pop(uid, None)
+            self._pending_remove.pop(uid, None)
+            tokens = await self._db.list_watched_tokens()
+            view_text, _ = await self._build_watchlist_view(0)
+            await self._send_reply_screen(msg, view_text, self._watchlist_reply_keyboard(tokens))
+            return True
+
+        if text == BTN_LIVE_LIQUIDITY:
+            await msg.reply_text("⏳ Fetching real-time on-chain liquidity for all watchlist tokens…")
+            view_text, _ = await self._build_live_all_view()
+            await self._send_reply_screen(msg, view_text, self._tokens_hub_reply_keyboard())
+            return True
+
+        if is_token_tap:
+            m = re.match(r"^🪙 #(\d+)\b", text)
+            if m:
+                tid = int(m.group(1))
+                tok = await self._db.get_watched_token_by_id(tid)
+                if tok is not None:
+                    self._active_token_id[uid] = tid
+                    self._active_wallet_id.pop(uid, None)
+                    self._pending_remove.pop(uid, None)
+                    view_text, _ = await self._build_token_detail_view(tid, 0)
+                    await self._send_reply_screen(msg, view_text, self._token_detail_reply_keyboard(tok))
+                    return True
+            tokens = await self._db.list_watched_tokens()
+            view_text, _ = await self._build_watchlist_view(0)
+            await self._send_reply_screen(msg, view_text, self._watchlist_reply_keyboard(tokens))
+            return True
+
+        # Wallets Hub & Wallet Actions
+        if text in (BTN_WALLETS_HUB, BTN_BACK_WALLETS):
+            self._active_wallet_id.pop(uid, None)
+            self._pending_remove.pop(uid, None)
+            view_text, _ = await self._build_wallets_hub_view()
+            await self._send_reply_screen(msg, view_text, self._wallets_hub_reply_keyboard())
+            return True
+
+        if text == BTN_ADD_WALLET:
+            self._flows[uid] = _AdminFlowState(mode="rk_wadd_chain")
+            await self._send_reply_screen(
+                msg,
+                "👛 <b>Add Target Wallet / Contract</b>\n\nStep 1/4: Select the blockchain network below:",
+                self._chain_reply_keyboard(back_label=BTN_BACK_WALLETS),
+            )
+            return True
+
+        if text == BTN_WALLET_LIST:
+            self._active_wallet_id.pop(uid, None)
+            self._pending_remove.pop(uid, None)
+            wallets = await self._db.list_watched_wallets()
+            view_text, _ = await self._build_wallet_list_view(0)
+            await self._send_reply_screen(msg, view_text, self._wallet_list_reply_keyboard(wallets))
+            return True
+
+        if is_wallet_tap:
+            m = re.match(r"^👛 #(\d+)\b", text)
+            if m:
+                wid = int(m.group(1))
+                w = await self._db.get_watched_wallet_by_id(wid)
+                if w is not None:
+                    self._active_wallet_id[uid] = wid
+                    self._active_token_id.pop(uid, None)
+                    self._pending_remove.pop(uid, None)
+                    view_text, _ = await self._build_wallet_detail_view(wid, 0)
+                    await self._send_reply_screen(msg, view_text, self._wallet_detail_reply_keyboard(w))
+                    return True
+            wallets = await self._db.list_watched_wallets()
+            view_text, _ = await self._build_wallet_list_view(0)
+            await self._send_reply_screen(msg, view_text, self._wallet_list_reply_keyboard(wallets))
+            return True
+
+        # Context-aware Token / Wallet Detail Actions
+        if text in (
+            BTN_ITEM_TOGGLE_PAUSE,
+            BTN_ITEM_TOGGLE_RESUME,
+            BTN_ITEM_EDIT_USD,
+            BTN_ITEM_LIVE,
+            BTN_ITEM_RESCAN,
+            BTN_ITEM_PRIORITY_TOGGLE,
+            BTN_ITEM_REMOVE,
+            BTN_ITEM_CONFIRM_REMOVE,
+        ):
+            tid = self._active_token_id.get(uid)
+            wid = self._active_wallet_id.get(uid)
+            if tid is not None:
+                tok = await self._db.get_watched_token_by_id(tid)
+                if tok is None:
+                    tokens = await self._db.list_watched_tokens()
+                    view_text, _ = await self._build_watchlist_view(0)
+                    await self._send_reply_screen(msg, view_text, self._watchlist_reply_keyboard(tokens))
+                    return True
+                if text in (BTN_ITEM_TOGGLE_PAUSE, BTN_ITEM_TOGGLE_RESUME):
+                    await self._db.update_watched_token(tid, is_active=not tok.is_active)
+                    self._monitor.notify_watchlist_changed(tok.chain)
+                    tok = await self._db.get_watched_token_by_id(tid) or tok
+                    view_text, _ = await self._build_token_detail_view(tid, 0)
+                    await self._send_reply_screen(msg, view_text, self._token_detail_reply_keyboard(tok))
+                    return True
+                if text == BTN_ITEM_EDIT_USD:
+                    self._flows[uid] = _AdminFlowState(mode="edit_threshold", token_id=tid)
+                    await self._send_reply_screen(
+                        msg,
+                        f"💵 <b>Edit Min Liquidity USD for {esc(tok.symbol)}</b>\n\n"
+                        f"Current: <b>{fmt_usd(tok.min_usd_threshold)}</b>\n"
+                        "Tap a preset or type a custom USD amount:",
+                        self._prompt_reply_keyboard(presets=["$100", "$500", "$1,000", "$5,000"]),
+                    )
+                    return True
+                if text == BTN_ITEM_LIVE:
+                    chain = self._settings.chains.get(tok.chain.lower())
+                    if chain is None:
+                        await self._send_reply_screen(
+                            msg,
+                            f"⚠️ Chain <b>{esc(tok.chain.upper())}</b> is disabled.",
+                            self._token_detail_reply_keyboard(tok),
+                        )
+                        return True
+                    snap = await self._monitor.fetch_live_liquidity_for_token(
+                        tok.chain,
+                        tok.token_address,
+                        pair_address=tok.pair_address,
+                        dex_name=tok.dex_name,
+                        known_symbol=tok.symbol,
+                        known_name=tok.name,
+                        known_decimals=tok.decimals,
+                    )
+                    await self._send_reply_screen(
+                        msg,
+                        format_single_liquidity_html(snap, chain.explorer_url, chain.dexscreener_chain),
+                        self._token_detail_reply_keyboard(tok),
+                    )
+                    return True
+                if text == BTN_ITEM_RESCAN:
+                    if tok.chain.lower() in self._settings.chains:
+                        pairs = await self._monitor.discover_pairs_for_token(
+                            tok.chain, tok.token_address, force_refresh=True
+                        )
+                        if pairs:
+                            best = pairs[0]
+                            await self._db.update_watched_token(
+                                tid, pair_address=best.pair_address, dex_name=best.dex_name
+                            )
+                            self._monitor.notify_watchlist_changed(tok.chain)
+                    tok = await self._db.get_watched_token_by_id(tid) or tok
+                    view_text, _ = await self._build_token_detail_view(tid, 0)
+                    await self._send_reply_screen(msg, view_text, self._token_detail_reply_keyboard(tok))
+                    return True
+                if text == BTN_ITEM_REMOVE:
+                    self._pending_remove[uid] = ("token", tid)
+                    await self._send_reply_screen(
+                        msg,
+                        f"🗑️ Confirm removing <b>{esc(tok.symbol)}</b> ({esc(tok.chain.upper())})?",
+                        self._make_reply_kb([[BTN_ITEM_CONFIRM_REMOVE, BTN_WATCHLIST], [BTN_MAIN_MENU]]),
+                    )
+                    return True
+                if text == BTN_ITEM_CONFIRM_REMOVE and self._pending_remove.get(uid) == ("token", tid):
+                    self._pending_remove.pop(uid, None)
+                    self._active_token_id.pop(uid, None)
+                    await self._db.delete_watched_token(tid)
+                    self._monitor.notify_watchlist_changed(tok.chain)
+                    tokens = await self._db.list_watched_tokens()
+                    view_text, _ = await self._build_watchlist_view(0)
+                    await self._send_reply_screen(
+                        msg,
+                        f"✅ Removed <b>{esc(tok.symbol)}</b>.\n\n{view_text}",
+                        self._watchlist_reply_keyboard(tokens),
+                    )
+                    return True
+
+            if wid is not None:
+                w = await self._db.get_watched_wallet_by_id(wid)
+                if w is None:
+                    wallets = await self._db.list_watched_wallets()
+                    view_text, _ = await self._build_wallet_list_view(0)
+                    await self._send_reply_screen(msg, view_text, self._wallet_list_reply_keyboard(wallets))
+                    return True
+                if text in (BTN_ITEM_TOGGLE_PAUSE, BTN_ITEM_TOGGLE_RESUME):
+                    await self._db.update_watched_wallet(wid, is_active=not w.is_active)
+                    self._monitor.notify_watchlist_changed(w.chain)
+                    w = await self._db.get_watched_wallet_by_id(wid) or w
+                    view_text, _ = await self._build_wallet_detail_view(wid, 0)
+                    await self._send_reply_screen(msg, view_text, self._wallet_detail_reply_keyboard(w))
+                    return True
+                if text == BTN_ITEM_EDIT_USD:
+                    self._flows[uid] = _AdminFlowState(mode="wedit_thresh", wallet_id=wid)
+                    await self._send_reply_screen(
+                        msg,
+                        f"💵 <b>Edit Inflow Min USD</b>\n\nCurrent: <b>{fmt_usd(w.min_usd_threshold)}</b>\n"
+                        "Tap a preset or type a custom USD amount:",
+                        self._prompt_reply_keyboard(presets=["$100", "$500", "$1,000", "$2,000"]),
+                    )
+                    return True
+                if text == BTN_ITEM_PRIORITY_TOGGLE:
+                    await self._db.update_watched_wallet(
+                        wid, priority_outgoing_enabled=not w.priority_outgoing_enabled
+                    )
+                    w = await self._db.get_watched_wallet_by_id(wid) or w
+                    view_text, _ = await self._build_wallet_detail_view(wid, 0)
+                    await self._send_reply_screen(msg, view_text, self._wallet_detail_reply_keyboard(w))
+                    return True
+                if text == BTN_ITEM_REMOVE:
+                    self._pending_remove[uid] = ("wallet", wid)
+                    await self._send_reply_screen(
+                        msg,
+                        f"🗑️ Confirm removing wallet <code>{esc(short_addr(w.wallet_address))}</code> ({esc(w.chain.upper())})?",
+                        self._make_reply_kb([[BTN_ITEM_CONFIRM_REMOVE, BTN_WALLET_LIST], [BTN_MAIN_MENU]]),
+                    )
+                    return True
+                if text == BTN_ITEM_CONFIRM_REMOVE and self._pending_remove.get(uid) == ("wallet", wid):
+                    self._pending_remove.pop(uid, None)
+                    self._active_wallet_id.pop(uid, None)
+                    await self._db.delete_watched_wallet(wid)
+                    self._monitor.notify_watchlist_changed(w.chain)
+                    wallets = await self._db.list_watched_wallets()
+                    view_text, _ = await self._build_wallet_list_view(0)
+                    await self._send_reply_screen(
+                        msg,
+                        f"✅ Removed target wallet.\n\n{view_text}",
+                        self._wallet_list_reply_keyboard(wallets),
+                    )
+                    return True
+            return True
+
+        # Settings & Sub-Settings Screens + Instant Bottom Toggles
+        if text in (BTN_SETTINGS_HUB, BTN_BACK_SETTINGS):
+            self._active_settings_screen[uid] = "settings"
+            cfg = await self._load_effective_bot_config()
+            view_text, _ = await self._build_settings_view()
+            await self._send_reply_screen(msg, view_text, self._settings_reply_keyboard(cfg))
+            return True
+
+        if text == BTN_CHANNELS_PUBLIC:
+            self._active_settings_screen[uid] = "public"
+            cfg = await self._load_effective_bot_config()
+            view_text, _ = await self._build_public_settings_view()
+            await self._send_reply_screen(msg, view_text, self._public_settings_reply_keyboard(cfg))
+            return True
+
+        if text in (BTN_THRESHOLDS_PRIORITY, BTN_PRIORITY_SETTINGS):
+            self._active_settings_screen[uid] = "alerts"
+            cfg = await self._load_effective_bot_config()
+            view_text, _ = await self._build_alert_thresholds_view()
+            await self._send_reply_screen(msg, view_text, self._alert_thresholds_reply_keyboard(cfg))
+            return True
+
+        if text in (BTN_PUBLIC_ON, BTN_PUBLIC_OFF, BTN_TURN_OFF_PUBLIC, BTN_TURN_ON_PUBLIC):
+            try:
+                cfg_now = await self._load_effective_bot_config()
+                new_state = not bool(cfg_now.public_notifications_enabled)
+                await self._db.update_bot_config(public_notifications_enabled=new_state)
+                self._cached_public_notifications_enabled = new_state
+                status_note = ""
+            except Exception as exc:
+                status_note = f"\n\n❌ Failed to save setting: {esc(exc)}"
+            cfg = await self._load_effective_bot_config()
+            if text in (BTN_TURN_OFF_PUBLIC, BTN_TURN_ON_PUBLIC) or self._active_settings_screen.get(uid) == "public":
+                view_text, _ = await self._build_public_settings_view()
+                kb = self._public_settings_reply_keyboard(cfg)
+            else:
+                view_text, _ = await self._build_settings_view()
+                kb = self._settings_reply_keyboard(cfg)
+            await self._send_reply_screen(msg, f"{view_text}{status_note}", kb)
+            return True
+
+        if text in (BTN_PRIORITY_ON, BTN_PRIORITY_OFF, BTN_TURN_OFF_PRIORITY, BTN_TURN_ON_PRIORITY):
+            cfg_now = await self._load_effective_bot_config()
+            await self._db.update_bot_config(
+                priority_outgoing_enabled=not bool(cfg_now.priority_outgoing_enabled)
+            )
+            cfg = await self._load_effective_bot_config()
+            if text in (BTN_TURN_OFF_PRIORITY, BTN_TURN_ON_PRIORITY) or self._active_settings_screen.get(uid) == "alerts":
+                view_text, _ = await self._build_alert_thresholds_view()
+                kb = self._alert_thresholds_reply_keyboard(cfg)
+            else:
+                view_text, _ = await self._build_settings_view()
+                kb = self._settings_reply_keyboard(cfg)
+            await self._send_reply_screen(msg, view_text, kb)
+            return True
+
+        if text == BTN_ALERT_CHAT_ID:
+            self._flows[uid] = _AdminFlowState(mode="set_alert_chat")
+            await self._send_reply_screen(
+                msg,
+                "📢 <b>Update Primary Alert Chat ID</b>\n\n"
+                "Send the numeric Telegram Chat ID (e.g. <code>-1001234567890</code>) or tap <b>📩 Use My DM</b> below:",
+                self._prompt_reply_keyboard(extra_top=[BTN_USE_MY_DM]),
+            )
+            return True
+
+        if text == BTN_DEFAULT_MIN_USD:
+            self._flows[uid] = _AdminFlowState(mode="set_default_min")
+            await self._send_reply_screen(
+                msg,
+                "💵 <b>Update Global Default Min USD</b>\n\n"
+                "Tap a preset or type a custom USD liquidity threshold:",
+                self._prompt_reply_keyboard(presets=["$100", "$500", "$1,000", "$5,000"]),
+            )
+            return True
+
+        if text == BTN_PRIORITY_MIN_USD:
+            self._flows[uid] = _AdminFlowState(mode="set_prio_min")
+            await self._send_reply_screen(
+                msg,
+                "⚡ <b>Update Priority Outgoing Min USD</b>\n\n"
+                "Tap a preset or type a custom USD amount:",
+                self._prompt_reply_keyboard(presets=["$100", "$500", "$1,000", "$2,000"]),
+            )
+            return True
+
+        if text == BTN_SEND_TEST_ALERT:
+            cfg = await self._load_effective_bot_config()
+            target_chat = cfg.alert_chat_id
+            if self._app is None:
+                status_note = "⚠️ Bot transport is currently reconnecting; please retry."
+            else:
+                try:
+                    await self._app.bot.send_message(
+                        chat_id=target_chat,
+                        text=(
+                            "🧪 <b>Liquidity Radar Test Alert</b>\n\n"
+                            "✅ Your alert channel is properly connected and receiving messages."
+                        ),
+                        parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
+                    )
+                    status_note = f"✅ Test alert delivered to <code>{target_chat}</code>."
+                except Exception as exc:
+                    status_note = f"❌ Failed to send to <code>{target_chat}</code>: {esc(exc)}"
+            if self._active_settings_screen.get(uid) == "public":
+                view_text, _ = await self._build_public_settings_view()
+                kb = self._public_settings_reply_keyboard(cfg)
+            else:
+                view_text, _ = await self._build_settings_view()
+                kb = self._settings_reply_keyboard(cfg)
+            await self._send_reply_screen(msg, f"{view_text}\n\n{status_note}", kb)
+            return True
+
+        # Health Screen
+        if text in (BTN_SYSTEM_HEALTH, BTN_REFRESH_HEALTH):
+            view_text, _ = await self._build_health_view()
+            await self._send_reply_screen(msg, view_text, self._health_reply_keyboard())
+            return True
+
+        # nFXCF Counter Sub-Menu (Strictly Admin-Only!)
+        nfxcf_map = {
+            BTN_NFXCF_COUNTER: "count",
+            BTN_NFXCF_COUNT: "count",
+            BTN_NFXCF_TODAY: "today",
+            BTN_NFXCF_REWARD: "reward",
+            BTN_NFXCF_HELP: "help",
+        }
+        if text == BTN_NFXCF_REFRESH:
+            active_view = self._last_nfxcf_view.get(uid, "count")
+            view_text, _ = await self._render_nfxcf_view(active_view)
+            await self._send_reply_screen(msg, view_text, self._nfxcf_reply_keyboard())
+            return True
+        if text in nfxcf_map:
+            view_key = nfxcf_map[text]
+            self._last_nfxcf_view[uid] = view_key
+            view_text, _ = await self._render_nfxcf_view(view_key)
+            await self._send_reply_screen(msg, view_text, self._nfxcf_reply_keyboard())
+            return True
+
+        return False
 
     async def _on_text(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
@@ -3188,11 +3959,12 @@ class TelegramAdminBot:
 
             if self.is_owner(new_admin_id):
                 self._flows.pop(uid, None)
-                view_text, kb = await self._build_admin_management_view()
-                await update.effective_message.reply_text(
-                    text=f"ℹ️ User <code>{new_admin_id}</code> is already the Bot Owner.\n\n{view_text}",
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=kb,
+                admins = await self._db.list_bot_admins()
+                view_text, _ = await self._build_admin_management_view()
+                await self._send_reply_screen(
+                    update.effective_message,
+                    f"ℹ️ User <code>{new_admin_id}</code> is already the Bot Owner.\n\n{view_text}",
+                    self._admins_reply_keyboard(admins),
                 )
                 return
 
@@ -3200,11 +3972,12 @@ class TelegramAdminBot:
             await self._db.add_bot_admin(user_id=new_admin_id, added_by=uid, label=label)
             await self.refresh_admin_cache()
             self._flows.pop(uid, None)
-            view_text, kb = await self._build_admin_management_view()
-            await update.effective_message.reply_text(
-                text=f"✅ Added Admin <code>{new_admin_id}</code>!\n\n{view_text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+            admins = await self._db.list_bot_admins()
+            view_text, _ = await self._build_admin_management_view()
+            await self._send_reply_screen(
+                update.effective_message,
+                f"✅ Added Admin <code>{new_admin_id}</code>!\n\n{view_text}",
+                self._admins_reply_keyboard(admins),
             )
             return
 
@@ -3250,25 +4023,10 @@ class TelegramAdminBot:
             report = format_single_liquidity_html(snap, chain.explorer_url, chain.dexscreener_chain)
             norm = normalize_address(text)
             self._last_quick_checks[uid] = (chain_key, norm)
-            kb = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "➕ Add This Token to Watchlist",
-                            callback_data="quickadd:last",
-                        )
-                    ],
-                    [
-                        InlineKeyboardButton("🔎 Check Another", callback_data="menu:quick_check"),
-                        InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home"),
-                    ],
-                ]
-            )
-            await status_msg.edit_text(
-                text=report,
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
-                disable_web_page_preview=True,
+            await self._send_reply_screen(
+                update.effective_message,
+                report,
+                self._tokens_hub_reply_keyboard(),
             )
             return
 
@@ -3280,17 +4038,23 @@ class TelegramAdminBot:
             except ValueError:
                 await update.effective_message.reply_text(
                     "❌ Please enter a valid USD number (e.g. <code>500</code>).",
-                    parse_mode=ParseMode.HTML,
+                    parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
                 )
                 return
             token_id = flow.token_id
             self._flows.pop(uid, None)
             await self._db.update_watched_token(token_id, min_usd_threshold=val)
-            detail_text, kb = await self._build_token_detail_view(token_id, 0)
-            await update.effective_message.reply_text(
-                text=f"✅ Threshold updated!\n\n{detail_text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+            tok = await self._db.get_watched_token_by_id(token_id)
+            detail_text, _ = await self._build_token_detail_view(token_id, 0)
+            rkb = (
+                self._token_detail_reply_keyboard(tok)
+                if tok is not None
+                else self._tokens_hub_reply_keyboard()
+            )
+            await self._send_reply_screen(
+                update.effective_message,
+                f"✅ Threshold updated!\n\n{detail_text}",
+                rkb,
             )
             return
 
@@ -3306,11 +4070,12 @@ class TelegramAdminBot:
             self._flows.pop(uid, None)
             await self._db.update_bot_config(alert_chat_id=chat_id)
             self._cached_primary_chat_id = chat_id
-            settings_text, kb = await self._build_settings_view()
-            await update.effective_message.reply_text(
-                text=f"✅ Alert Chat ID updated!\n\n{settings_text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+            cfg = await self._load_effective_bot_config()
+            settings_text, _ = await self._build_settings_view()
+            await self._send_reply_screen(
+                update.effective_message,
+                f"✅ Alert Chat ID updated!\n\n{settings_text}",
+                self._settings_reply_keyboard(cfg),
             )
             return
 
@@ -3322,16 +4087,17 @@ class TelegramAdminBot:
             except ValueError:
                 await update.effective_message.reply_text(
                     "❌ Please enter a valid non-negative USD value.",
-                    parse_mode=ParseMode.HTML,
+                    parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
                 )
                 return
             self._flows.pop(uid, None)
             await self._db.update_bot_config(default_min_usd=val)
-            settings_text, kb = await self._build_settings_view()
-            await update.effective_message.reply_text(
-                text=f"✅ Global Default Min USD updated!\n\n{settings_text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+            cfg = await self._load_effective_bot_config()
+            settings_text, _ = await self._build_alert_thresholds_view()
+            await self._send_reply_screen(
+                update.effective_message,
+                f"✅ Global Default Min USD updated!\n\n{settings_text}",
+                self._alert_thresholds_reply_keyboard(cfg),
             )
             return
 
@@ -3343,16 +4109,17 @@ class TelegramAdminBot:
             except ValueError:
                 await update.effective_message.reply_text(
                     "❌ Please enter a valid non-negative USD value.",
-                    parse_mode=ParseMode.HTML,
+                    parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
                 )
                 return
             self._flows.pop(uid, None)
             await self._db.update_bot_config(priority_outgoing_min_usd=val)
-            settings_text, kb = await self._build_settings_view()
-            await update.effective_message.reply_text(
-                text=f"✅ Priority Outgoing Min USD updated!\n\n{settings_text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+            cfg = await self._load_effective_bot_config()
+            settings_text, _ = await self._build_alert_thresholds_view()
+            await self._send_reply_screen(
+                update.effective_message,
+                f"✅ Priority Outgoing Min USD updated!\n\n{settings_text}",
+                self._alert_thresholds_reply_keyboard(cfg),
             )
             return
 
@@ -3410,11 +4177,17 @@ class TelegramAdminBot:
             wid = flow.wallet_id
             self._flows.pop(uid, None)
             await self._db.update_watched_wallet(wid, min_usd_threshold=val)
-            detail_text, kb = await self._build_wallet_detail_view(wid, 0)
-            await update.effective_message.reply_text(
-                text=f"✅ Target wallet threshold updated!\n\n{detail_text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+            w_obj = await self._db.get_watched_wallet_by_id(wid)
+            detail_text, _ = await self._build_wallet_detail_view(wid, 0)
+            rkb = (
+                self._wallet_detail_reply_keyboard(w_obj)
+                if w_obj is not None
+                else self._wallets_hub_reply_keyboard()
+            )
+            await self._send_reply_screen(
+                update.effective_message,
+                f"✅ Target wallet threshold updated!\n\n{detail_text}",
+                rkb,
             )
             return
 
@@ -3426,17 +4199,23 @@ class TelegramAdminBot:
             except ValueError:
                 await update.effective_message.reply_text(
                     "❌ Please enter a valid non-negative USD number.",
-                    parse_mode=ParseMode.HTML,
+                    parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
                 )
                 return
             wid = flow.wallet_id
             self._flows.pop(uid, None)
             await self._db.update_watched_wallet(wid, priority_outgoing_threshold=val)
-            detail_text, kb = await self._build_wallet_detail_view(wid, 0)
-            await update.effective_message.reply_text(
-                text=f"✅ Wallet Priority Outgoing threshold updated!\n\n{detail_text}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
+            w_obj = await self._db.get_watched_wallet_by_id(wid)
+            detail_text, _ = await self._build_wallet_detail_view(wid, 0)
+            rkb = (
+                self._wallet_detail_reply_keyboard(w_obj)
+                if w_obj is not None
+                else self._wallets_hub_reply_keyboard()
+            )
+            await self._send_reply_screen(
+                update.effective_message,
+                f"✅ Wallet Priority Outgoing threshold updated!\n\n{detail_text}",
+                rkb,
             )
             return
 

@@ -76,6 +76,9 @@ BROADCAST_CONCURRENCY = 15
 BROADCAST_BATCH_SIZE = 20
 BROADCAST_PACING_SECONDS = 0.04
 SYNC_BROADCAST_THRESHOLD = 25
+TELEGRAM_SEND_TIMEOUT_SECONDS = 15.0
+MAX_QUEUE_RETRY_ROUNDS = 3
+QUEUE_RETRY_BASE_DELAY_SECONDS = 3.0
 
 # Alert Delivery Priority Tiers (lower integer = higher delivery priority)
 PRIORITY_CRITICAL = 1  # Priority Outgoing Alerts & Owner Watchdog Alerts
@@ -188,6 +191,8 @@ def format_live_liquidity_summary_html(
 
     total_combined_usd = Decimal("0")
     lines = ["📊 <b>Live Liquidity — All Watchlist Tokens</b>", ""]
+    omitted = 0
+    char_budget = 3750
 
     for idx, snap in enumerate(snapshots, start=1):
         tok = tokens_by_key.get((snap.chain.lower(), snap.token_address.lower()))
@@ -196,20 +201,27 @@ def format_live_liquidity_summary_html(
         chain_label = chain_cfg.name if chain_cfg else snap.chain.upper()
 
         if snap.error:
-            lines.append(
+            entry = (
                 f"{idx}. {status_icon} <b>{esc(snap.symbol)}</b> ({esc(chain_label)})\n"
                 f"   └ ⚠️ <i>{esc(snap.error)}</i>"
             )
-            continue
+        else:
+            total_combined_usd += snap.total_liquidity_usd
+            price_str = f" | Price: {fmt_usd(snap.token_price_usd)}" if snap.token_price_usd > 0 else ""
+            entry = (
+                f"{idx}. {status_icon} <b>{esc(snap.symbol)}</b> ({esc(chain_label)} · {esc(snap.dex_name)})\n"
+                f"   ├ 💧 Pool: <b>{fmt_usd(snap.total_liquidity_usd)}</b>{price_str}\n"
+                f"   └ 📦 Reserves: <code>{fmt_token_qty(snap.quote_reserve)} {esc(snap.quote_symbol)}</code>"
+                f" + <code>{fmt_token_qty(snap.token_reserve)} {esc(snap.symbol)}</code>"
+            )
 
-        total_combined_usd += snap.total_liquidity_usd
-        price_str = f" | Price: {fmt_usd(snap.token_price_usd)}" if snap.token_price_usd > 0 else ""
-        lines.append(
-            f"{idx}. {status_icon} <b>{esc(snap.symbol)}</b> ({esc(chain_label)} · {esc(snap.dex_name)})\n"
-            f"   ├ 💧 Pool: <b>{fmt_usd(snap.total_liquidity_usd)}</b>{price_str}\n"
-            f"   └ 📦 Reserves: <code>{fmt_token_qty(snap.quote_reserve)} {esc(snap.quote_symbol)}</code>"
-            f" + <code>{fmt_token_qty(snap.token_reserve)} {esc(snap.symbol)}</code>"
-        )
+        if sum(len(l) + 1 for l in lines) + len(entry) > char_budget:
+            omitted += 1
+            continue
+        lines.append(entry)
+
+    if omitted > 0:
+        lines.append(f"<i>… and {omitted} more token(s) (view via Manage Watchlist)</i>")
 
     lines.append("")
     lines.append(f"💰 <b>Combined Tracked Liquidity:</b> <b>{fmt_usd(total_combined_usd)}</b>")
@@ -451,6 +463,8 @@ class TelegramAdminBot:
         self._flows: dict[int, _AdminFlowState] = {}
         self._last_quick_checks: dict[int, tuple[str, str]] = {}
         self._delegated_admin_ids: set[int] = set()
+        self._cached_primary_chat_id: int = int(settings.alert_chat_id)
+        self._cached_active_user_ids: list[int] = []
         self._broadcast_tasks: set[asyncio.Task[Any]] = set()
         self._broadcast_sem = asyncio.Semaphore(BROADCAST_CONCURRENCY)
         # Priority delivery queue ensuring Priority Outgoing & high-value alerts go first
@@ -459,6 +473,8 @@ class TelegramAdminBot:
         )
         self._alert_seq = itertools.count()
         self._queue_worker_task: Optional[asyncio.Task[Any]] = None
+        self._send_timeout_seconds: float = TELEGRAM_SEND_TIMEOUT_SECONDS
+        self._retry_base_delay_seconds: float = QUEUE_RETRY_BASE_DELAY_SECONDS
 
         # Delivery health telemetry counters
         self._alerts_delivered: int = 0
@@ -527,6 +543,103 @@ class TelegramAdminBot:
     # -------------------------------------------------------------------------
     # Public Alert Dispatcher & Rate-Limited DM Broadcaster
     # -------------------------------------------------------------------------
+    async def _send_single_message_status(
+        self,
+        chat_id: int,
+        html_body: str,
+        *,
+        is_user_dm: bool,
+    ) -> str:
+        """Deliver one HTML alert returning `'sent'`, `'permanent_error'`, or `'transient_error'`.
+
+        Releases the broadcast semaphore BEFORE any `RetryAfter` or backoff sleep so rate-limited
+        recipients never cause head-of-line blocking, and bounds every `send_message` call with
+        a strict timeout so hung sockets can never deadlock the alert queue worker.
+        """
+        if self._app is None:
+            return "transient_error"
+
+        parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
+        max_attempts = 5
+        transient_errors = 0
+
+        for attempt in range(1, max_attempts + 1):
+            if self._app is None:
+                return "transient_error"
+
+            sleep_after: float = 0.0
+            try:
+                async with self._broadcast_sem:
+                    await asyncio.wait_for(
+                        self._app.bot.send_message(
+                            chat_id=chat_id,
+                            text=html_body,
+                            parse_mode=parse_mode,
+                            disable_web_page_preview=True,
+                        ),
+                        timeout=self._send_timeout_seconds,
+                    )
+                if is_user_dm and BROADCAST_PACING_SECONDS > 0:
+                    await asyncio.sleep(BROADCAST_PACING_SECONDS)
+                self._alerts_delivered += 1
+                self._consecutive_delivery_failures = 0
+                self._last_delivery_at = utc_now_iso()
+                self._last_delivery_error = None
+                return "sent"
+            except RetryAfter as exc:
+                self._rate_limit_hits += 1
+                if attempt >= max_attempts:
+                    self._alerts_failed += 1
+                    self._consecutive_delivery_failures += 1
+                    self._last_delivery_error = str(exc)[:150]
+                    logger.warning(
+                        "Alert delivery hit RetryAfter on final attempt; will queue retry",
+                        extra={"ctx": {"chat_id": chat_id, "error": str(exc)[:150]}},
+                    )
+                    return "transient_error"
+                wait_s = float(getattr(exc, "retry_after", 2.0))
+                sleep_after = min(max(0.05, wait_s), 15.0) + random.uniform(0.05, 0.25)
+            except Exception as exc:
+                if _is_permanent_delivery_error(exc):
+                    if is_user_dm:
+                        try:
+                            await self._db.set_bot_user_active(chat_id, False)
+                        except Exception:
+                            pass
+                        logger.info(
+                            "Deactivated unreachable subscriber DM",
+                            extra={"ctx": {"chat_id": chat_id, "reason": str(exc)[:120]}},
+                        )
+                    else:
+                        self._alerts_failed += 1
+                        self._last_delivery_error = str(exc)[:150]
+                        logger.error(
+                            "Alert destination chat rejected message",
+                            extra={"ctx": {"chat_id": chat_id, "error": str(exc)[:150]}},
+                        )
+                    return "permanent_error"
+
+                transient_errors += 1
+                err_text = (
+                    f"Telegram send_message timed out after {self._send_timeout_seconds:.1f}s"
+                    if isinstance(exc, asyncio.TimeoutError)
+                    else str(exc)[:150]
+                )
+                if transient_errors >= 3 or attempt >= max_attempts:
+                    self._alerts_failed += 1
+                    self._consecutive_delivery_failures += 1
+                    self._last_delivery_error = err_text
+                    logger.warning(
+                        "Alert delivery failed transiently after retries",
+                        extra={"ctx": {"chat_id": chat_id, "error": err_text}},
+                    )
+                    return "transient_error"
+                sleep_after = min(1.0 * (2 ** (transient_errors - 1)), 6.0) + random.uniform(0.05, 0.25)
+
+            if sleep_after > 0:
+                await asyncio.sleep(sleep_after)
+        return "transient_error"
+
     async def _send_single_message(
         self,
         chat_id: int,
@@ -535,61 +648,50 @@ class TelegramAdminBot:
         is_user_dm: bool,
     ) -> bool:
         """Deliver one HTML alert with RetryAfter handling and Forbidden auto-deactivation."""
-        if self._app is None:
-            return False
+        status = await self._send_single_message_status(
+            chat_id, html_body, is_user_dm=is_user_dm
+        )
+        return status == "sent"
 
-        parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
-        async with self._broadcast_sem:
-            for attempt in range(1, 4):
-                try:
-                    await self._app.bot.send_message(
-                        chat_id=chat_id,
-                        text=html_body,
-                        parse_mode=parse_mode,
-                        disable_web_page_preview=True,
-                    )
-                    if is_user_dm and BROADCAST_PACING_SECONDS > 0:
-                        await asyncio.sleep(BROADCAST_PACING_SECONDS)
-                    self._alerts_delivered += 1
-                    self._consecutive_delivery_failures = 0
-                    self._last_delivery_at = utc_now_iso()
-                    self._last_delivery_error = None
-                    return True
-                except RetryAfter as exc:
-                    self._rate_limit_hits += 1
-                    wait_s = float(getattr(exc, "retry_after", 2.0))
-                    await asyncio.sleep(min(wait_s, 15.0) + random.uniform(0.1, 0.5))
-                except Exception as exc:
-                    if _is_permanent_delivery_error(exc):
-                        if is_user_dm:
-                            try:
-                                await self._db.set_bot_user_active(chat_id, False)
-                            except Exception:
-                                pass
-                            logger.info(
-                                "Deactivated unreachable subscriber DM",
-                                extra={"ctx": {"chat_id": chat_id, "reason": str(exc)[:120]}},
-                            )
-                        else:
-                            self._alerts_failed += 1
-                            self._last_delivery_error = str(exc)[:150]
-                            logger.error(
-                                "Alert destination chat rejected message",
-                                extra={"ctx": {"chat_id": chat_id, "error": str(exc)[:150]}},
-                            )
-                        return False
-                    if attempt >= 3:
-                        self._alerts_failed += 1
-                        self._consecutive_delivery_failures += 1
-                        self._last_delivery_error = str(exc)[:150]
-                        logger.warning(
-                            "Alert delivery failed after retries",
-                            extra={"ctx": {"chat_id": chat_id, "error": str(exc)[:150]}},
-                        )
-                        return False
-                    backoff = min(1.0 * (2 ** (attempt - 1)), 6.0) + random.uniform(0.1, 0.4)
-                    await asyncio.sleep(backoff)
-        return False
+    def _schedule_delayed_retry(
+        self,
+        *,
+        priority: int,
+        recipients: list[tuple[int, bool]],
+        html_body: str,
+        log_event: str,
+        log_ctx: dict[str, Any],
+        retry_round: int,
+    ) -> None:
+        """Re-enqueue transient-failed recipients after backoff without blocking the queue worker."""
+        delay = min(self._retry_base_delay_seconds * (2 ** max(0, retry_round - 1)), 25.0)
+
+        async def _requeue() -> None:
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                self.enqueue_priority_broadcast(
+                    priority=priority,
+                    recipients=recipients,
+                    html_body=html_body,
+                    log_event=log_event,
+                    log_ctx=log_ctx,
+                    retry_round=retry_round,
+                )
+            except asyncio.CancelledError:
+                # Re-enqueue immediately on worker cancellation so Watchdog restart delivers them
+                self.enqueue_priority_broadcast(
+                    priority=priority,
+                    recipients=recipients,
+                    html_body=html_body,
+                    log_event=log_event,
+                    log_ctx=log_ctx,
+                    retry_round=retry_round,
+                )
+
+        task = asyncio.create_task(_requeue(), name=f"alert_retry_r{retry_round}")
+        self._broadcast_tasks.add(task)
+        task.add_done_callback(self._broadcast_tasks.discard)
 
     async def _deliver_chunked_broadcast(
         self,
@@ -598,40 +700,108 @@ class TelegramAdminBot:
         *,
         log_event: str,
         log_ctx: dict[str, Any],
+        priority: int = PRIORITY_NORMAL,
+        retry_round: int = 0,
     ) -> int:
-        """Deliver an alert in controlled batches with bounded concurrency & per-recipient isolation."""
+        """Deliver an alert in controlled batches with isolation and non-blocking retry of transient failures."""
         if not recipients:
             return 0
         delivered = 0
+        transient_failed: list[tuple[int, bool]] = []
+
         for idx in range(0, len(recipients), BROADCAST_BATCH_SIZE):
             batch = recipients[idx : idx + BROADCAST_BATCH_SIZE]
             results = await asyncio.gather(
                 *[
-                    self._send_single_message(cid, html_body, is_user_dm=is_dm)
+                    self._send_single_message_status(cid, html_body, is_user_dm=is_dm)
                     for cid, is_dm in batch
                 ],
                 return_exceptions=True,
             )
-            delivered += sum(1 for r in results if r is True)
+            for (cid, is_dm), res in zip(batch, results):
+                if res == "sent":
+                    delivered += 1
+                elif res == "transient_error" or isinstance(res, Exception):
+                    transient_failed.append((cid, is_dm))
+
+        if (
+            transient_failed
+            and retry_round < MAX_QUEUE_RETRY_ROUNDS
+            and self._queue_worker_task is not None
+            and not self._queue_worker_task.done()
+        ):
+            logger.info(
+                "Scheduling non-blocking retry for transient failed alert recipients",
+                extra={
+                    "ctx": {
+                        **log_ctx,
+                        "retry_round": retry_round + 1,
+                        "retry_count": len(transient_failed),
+                    }
+                },
+            )
+            self._schedule_delayed_retry(
+                priority=priority,
+                recipients=transient_failed,
+                html_body=html_body,
+                log_event=log_event,
+                log_ctx=log_ctx,
+                retry_round=retry_round + 1,
+            )
 
         logger.info(
             log_event,
-            extra={"ctx": {**log_ctx, "delivered": delivered, "targeted": len(recipients)}},
+            extra={
+                "ctx": {
+                    **log_ctx,
+                    "delivered": delivered,
+                    "targeted": len(recipients),
+                    "transient_failed": len(transient_failed),
+                }
+            },
         )
         return delivered
 
     async def _run_alert_queue_worker(self) -> None:
-        """Process queued background alert broadcasts strictly in priority order."""
+        """Process queued background alert broadcasts strictly in priority order without stalling."""
         try:
             while True:
-                _priority, _seq, item = await self._alert_queue.get()
+                # Wait cleanly while Telegram app is initializing or restarting under Watchdog
+                while self._app is None:
+                    await asyncio.sleep(0.2)
+
+                priority, _seq, item = await self._alert_queue.get()
                 try:
+                    if self._app is None:
+                        # Re-queue without dropping if app detached between get() and delivery
+                        self.enqueue_priority_broadcast(
+                            priority=priority,
+                            recipients=item["recipients"],
+                            html_body=item["html_body"],
+                            log_event=item["log_event"],
+                            log_ctx=item["log_ctx"],
+                            retry_round=int(item.get("retry_round", 0)),
+                        )
+                        continue
                     await self._deliver_chunked_broadcast(
                         item["recipients"],
                         item["html_body"],
                         log_event=item["log_event"],
                         log_ctx=item["log_ctx"],
+                        priority=priority,
+                        retry_round=int(item.get("retry_round", 0)),
                     )
+                except asyncio.CancelledError:
+                    # Preserve in-flight item across Watchdog restart instead of dropping it
+                    self.enqueue_priority_broadcast(
+                        priority=priority,
+                        recipients=item["recipients"],
+                        html_body=item["html_body"],
+                        log_event=item["log_event"],
+                        log_ctx=item["log_ctx"],
+                        retry_round=int(item.get("retry_round", 0)),
+                    )
+                    raise
                 except Exception as exc:
                     logger.warning(
                         "Priority alert queue delivery error (isolated)",
@@ -650,6 +820,7 @@ class TelegramAdminBot:
         html_body: str,
         log_event: str,
         log_ctx: dict[str, Any],
+        retry_round: int = 0,
     ) -> None:
         """Enqueue a broadcast job into the priority delivery queue."""
         self._alert_queue.put_nowait(
@@ -661,6 +832,7 @@ class TelegramAdminBot:
                     "html_body": html_body,
                     "log_event": log_event,
                     "log_ctx": log_ctx,
+                    "retry_round": int(retry_round),
                 },
             )
         )
@@ -689,20 +861,47 @@ class TelegramAdminBot:
         log_event: str,
         log_ctx: dict[str, Any],
     ) -> bool:
-        """Deliver immediately for small lists or queue remaining DMs by priority for large lists."""
+        """Deliver immediately for small lists, buffer if Telegram is restarting, or queue large lists."""
         if not recipients:
             return False
+
+        # Never drop alerts while Telegram is booting or restarting under Watchdog: buffer in priority queue
+        if self._app is None:
+            logger.info(
+                "Telegram app temporarily unavailable; buffering alert in priority queue",
+                extra={"ctx": {**log_ctx, "targeted": len(recipients), "priority": priority}},
+            )
+            self.enqueue_priority_broadcast(
+                priority=priority,
+                recipients=recipients,
+                html_body=html_body,
+                log_event=log_event,
+                log_ctx=log_ctx,
+            )
+            return True
+
         if len(recipients) <= SYNC_BROADCAST_THRESHOLD:
             delivered = await self._deliver_chunked_broadcast(
-                recipients, html_body, log_event=log_event, log_ctx=log_ctx
+                recipients,
+                html_body,
+                log_event=log_event,
+                log_ctx=log_ctx,
+                priority=priority,
             )
-            return delivered > 0
+            if delivered > 0:
+                return True
+            # If queue worker is running and retries were scheduled, report queued=True
+            return bool(self._queue_worker_task is not None and not self._queue_worker_task.done())
 
         primary_recipient = recipients[0]
-        remaining = recipients[1:]
-        primary_ok = await self._send_single_message(
+        remaining = list(recipients[1:])
+        primary_status = await self._send_single_message_status(
             primary_recipient[0], html_body, is_user_dm=primary_recipient[1]
         )
+        if primary_status == "transient_error":
+            # Never lose the primary alert channel on a transient failure: prepend for priority retry
+            remaining.insert(0, primary_recipient)
+
         if self._queue_worker_task is not None and not self._queue_worker_task.done():
             self.enqueue_priority_broadcast(
                 priority=priority,
@@ -714,54 +913,69 @@ class TelegramAdminBot:
         else:
             task = asyncio.create_task(
                 self._deliver_chunked_broadcast(
-                    remaining, html_body, log_event=log_event, log_ctx=log_ctx
+                    remaining,
+                    html_body,
+                    log_event=log_event,
+                    log_ctx=log_ctx,
+                    priority=priority,
                 ),
                 name=task_name,
             )
             self._broadcast_tasks.add(task)
             task.add_done_callback(self._broadcast_tasks.discard)
-        return primary_ok or bool(remaining)
+        return primary_status == "sent" or bool(remaining)
 
     async def _build_broadcast_recipients(
         self, *, include_all_admins: bool
     ) -> list[tuple[int, bool]]:
-        """Build ordered, deduplicated `(chat_id, is_user_dm)` recipient list."""
-        cfg = await self._db.get_bot_config()
-        primary_chat_id = cfg.alert_chat_id if cfg else self._settings.alert_chat_id
-
-        active_users = []
+        """Build ordered, deduplicated `(chat_id, is_user_dm)` recipient list with DB-blip cache fallback."""
+        primary_chat_id = self._cached_primary_chat_id
         try:
-            active_users = await self._db.list_active_bot_users()
+            cfg = await self._db.get_bot_config()
+            if cfg is not None:
+                primary_chat_id = int(cfg.alert_chat_id)
+                self._cached_primary_chat_id = primary_chat_id
         except Exception as exc:
             logger.warning(
-                "Failed to load opted-in bot_users; falling back to primary recipients",
-                extra={"ctx": {"error": str(exc)}},
+                "Failed to load bot_config for broadcast; using cached alert_chat_id",
+                extra={"ctx": {"error": str(exc)[:120], "fallback_chat_id": primary_chat_id}},
             )
 
-        user_dm_ids = {int(u.chat_id) for u in active_users}
-        target_ids: list[int] = [int(primary_chat_id)]
+        active_user_ids: list[int]
+        try:
+            active_users = await self._db.list_active_bot_users()
+            active_user_ids = [int(u.chat_id) for u in active_users]
+            self._cached_active_user_ids = list(active_user_ids)
+        except Exception as exc:
+            active_user_ids = list(self._cached_active_user_ids)
+            logger.warning(
+                "Failed to load opted-in bot_users; using cached subscriber list",
+                extra={"ctx": {"error": str(exc)[:120], "cached_users": len(active_user_ids)}},
+            )
+
+        user_dm_ids = set(active_user_ids)
+        target_ids: list[int] = [primary_chat_id]
 
         if include_all_admins:
             target_ids.append(int(self._settings.admin_id))
             try:
                 admins = await self._db.list_bot_admins()
-                target_ids.extend(int(a.user_id) for a in admins)
+                admin_ids = [int(a.user_id) for a in admins]
+                self._delegated_admin_ids = set(admin_ids)
+                target_ids.extend(admin_ids)
             except Exception as exc:
+                target_ids.extend(sorted(self._delegated_admin_ids))
                 logger.warning(
-                    "Failed to load bot_admins for priority alert",
-                    extra={"ctx": {"error": str(exc)}},
+                    "Failed to load bot_admins for priority alert; using cached admins",
+                    extra={"ctx": {"error": str(exc)[:120]}},
                 )
 
-        target_ids.extend(int(u.chat_id) for u in active_users)
+        target_ids.extend(active_user_ids)
         ordered_unique = list(dict.fromkeys(target_ids))
         return [(cid, cid in user_dm_ids) for cid in ordered_unique]
 
     async def send_liquidity_alert(self, alert: LiquidityAlert) -> bool:
         """Broadcast a formatted liquidity alert to `alert_chat_id` and all opted-in `bot_users`."""
-        if self._app is None:
-            logger.warning("Telegram app not ready; cannot send alert yet")
-            return False
-
         recipients = await self._build_broadcast_recipients(include_all_admins=False)
         html_body = format_liquidity_alert_html(alert)
         prio = PRIORITY_HIGH if alert.added_usd >= Decimal("1000") else PRIORITY_NORMAL
@@ -781,10 +995,6 @@ class TelegramAdminBot:
 
     async def send_wallet_alert(self, alert: WalletAlert) -> bool:
         """Broadcast a Target Wallet Inflow Alert or individual Priority Outgoing Alert."""
-        if self._app is None:
-            logger.warning("Telegram app not ready; cannot send wallet alert yet")
-            return False
-
         recipients = await self._build_broadcast_recipients(
             include_all_admins=alert.is_priority_outgoing
         )
@@ -855,6 +1065,11 @@ class TelegramAdminBot:
             while True:
                 if not app.updater.running:
                     raise RuntimeError("Telegram updater stopped unexpectedly")
+                if self._queue_worker_task is None or self._queue_worker_task.done():
+                    logger.warning("Priority alert queue worker stopped; respawning automatically")
+                    self._queue_worker_task = asyncio.create_task(
+                        self._run_alert_queue_worker(), name="priority_alert_queue_worker"
+                    )
                 heartbeat("running", None)
                 await asyncio.sleep(15.0)
         finally:
@@ -2014,6 +2229,16 @@ class TelegramAdminBot:
                 w = await self._db.get_watched_wallet_by_id(wallet_id)
                 if not w:
                     return
+                if w.chain.lower() not in self._settings.chains:
+                    kb = InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("⬅️ Wallet Details", callback_data=f"wal:view:{wallet_id}:{page}")]]
+                    )
+                    await self._safe_edit(
+                        query,
+                        f"⚠️ Chain <b>{esc(w.chain.upper())}</b> is currently disabled in <code>ENABLED_CHAINS</code>.",
+                        kb,
+                    )
+                    return
                 await self._safe_edit(
                     query,
                     f"⏳ Fetching <b>{hours}h</b> summary for "
@@ -2146,6 +2371,17 @@ class TelegramAdminBot:
                 tok = await self._db.get_watched_token_by_id(token_id)
                 if not tok:
                     return
+                chain = self._settings.chains.get(tok.chain.lower())
+                if chain is None:
+                    kb = InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("⬅️ Back", callback_data=f"tok:view:{token_id}:{page}")]]
+                    )
+                    await self._safe_edit(
+                        query,
+                        f"⚠️ Chain <b>{esc(tok.chain.upper())}</b> is currently disabled in <code>ENABLED_CHAINS</code>.",
+                        kb,
+                    )
+                    return
                 await self._safe_edit(query, f"⏳ Fetching live reserves for <b>{esc(tok.symbol)}</b>…")
                 snap = await self._monitor.fetch_live_liquidity_for_token(
                     tok.chain,
@@ -2156,7 +2392,6 @@ class TelegramAdminBot:
                     known_name=tok.name,
                     known_decimals=tok.decimals,
                 )
-                chain = self._settings.chains[tok.chain]
                 text = format_single_liquidity_html(snap, chain.explorer_url, chain.dexscreener_chain)
                 kb = InlineKeyboardMarkup(
                     [
@@ -2172,6 +2407,16 @@ class TelegramAdminBot:
             if action == "rescan":
                 tok = await self._db.get_watched_token_by_id(token_id)
                 if not tok:
+                    return
+                if tok.chain.lower() not in self._settings.chains:
+                    kb = InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("⬅️ Back", callback_data=f"tok:view:{token_id}:{page}")]]
+                    )
+                    await self._safe_edit(
+                        query,
+                        f"⚠️ Chain <b>{esc(tok.chain.upper())}</b> is currently disabled in <code>ENABLED_CHAINS</code>.",
+                        kb,
+                    )
                     return
                 await self._safe_edit(query, f"🔄 Scanning DEX factories on {esc(tok.chain.upper())}…")
                 pairs = await self._monitor.discover_pairs_for_token(

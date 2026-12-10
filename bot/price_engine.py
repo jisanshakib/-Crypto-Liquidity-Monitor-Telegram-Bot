@@ -84,6 +84,10 @@ class PriceEngine:
     def _get_lock(self, key: str) -> asyncio.Lock:
         lock = self._locks.get(key)
         if lock is None:
+            # Prune idle locks if cache grew large over long 24/7 uptime
+            if len(self._locks) >= 2000:
+                for old_k in [k for k, lk in list(self._locks.items()) if not lk.locked()][:500]:
+                    self._locks.pop(old_k, None)
             lock = asyncio.Lock()
             self._locks[key] = lock
         return lock
@@ -102,6 +106,10 @@ class PriceEngine:
             self._cache.pop(key, None)
 
     def _set_cache(self, key: str, price: Decimal, source: str) -> Decimal:
+        if len(self._cache) >= 2000 and key not in self._cache:
+            # Evict oldest entry to keep memory strictly bounded 24/7
+            oldest_key = min(self._cache.items(), key=lambda item: item[1].fetched_at)[0]
+            self._cache.pop(oldest_key, None)
         self._cache[key] = _CachedPrice(
             price_usd=price,
             source=source,

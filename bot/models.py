@@ -224,7 +224,10 @@ class WatchedWallet:
                 raw_targets = _json.loads(raw_targets)
             except Exception:
                 raw_targets = ["ALL"]
-        targets = [str(t) for t in raw_targets] if isinstance(raw_targets, list) and raw_targets else ["ALL"]
+        if isinstance(raw_targets, list):
+            targets = [str(t) for t in raw_targets]
+        else:
+            targets = ["ALL"]
         prio_thresh = data.get("priority_outgoing_threshold")
         return cls(
             id=data.get("id"),

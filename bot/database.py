@@ -231,6 +231,10 @@ class LRUDedupCache:
         while len(self._store) > self._max_size:
             self._store.popitem(last=False)
 
+    def remove(self, tx_hash: str, log_index: int) -> None:
+        key = (tx_hash.lower(), int(log_index))
+        self._store.pop(key, None)
+
 
 class PostgresDatabase:
     """Async PostgreSQL repository powered by an asyncpg pool.
@@ -506,7 +510,9 @@ class PostgresDatabase:
         return _record_to_watched_token(row) if row is not None else None
 
     async def upsert_watched_token(self, token: WatchedToken) -> WatchedToken:
-        """Insert a new watched token or update an existing `(chain, token_address)`."""
+        """Insert a new watched token or update an existing `(chain, token_address)` case-insensitively."""
+        existing = await self.get_watched_token(token.chain, token.token_address)
+        target_addr = existing.token_address if existing is not None else token.token_address
         sql = """
             INSERT INTO public.watched_tokens (
                 chain, token_address, symbol, name, decimals,
@@ -533,7 +539,7 @@ class PostgresDatabase:
             lambda c: c.fetchrow(
                 sql,
                 token.chain.lower(),
-                token.token_address,
+                target_addr,
                 token.symbol,
                 token.name,
                 int(token.decimals),
@@ -667,6 +673,24 @@ class PostgresDatabase:
             "mark_event_alert_sent",
             lambda c: c.execute(sql, bool(alert_sent), tx_hash.lower(), int(log_index)),
         )
+
+    async def release_unclaimed_event(self, tx_hash: str, log_index: int) -> None:
+        """Release a claimed processed_events row whose alert failed to enqueue/deliver so it can retry."""
+        self._dedup_cache.remove(tx_hash, log_index)
+        sql = """
+            DELETE FROM public.processed_events
+            WHERE tx_hash = $1 AND log_index = $2 AND alert_sent = FALSE
+        """
+        try:
+            await self._run_with_retry(
+                "release_unclaimed_event",
+                lambda c: c.execute(sql, tx_hash.lower(), int(log_index)),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to release unclaimed processed_event for retry",
+                extra={"ctx": {"tx_hash": tx_hash, "log_index": log_index, "error": str(exc)}},
+            )
 
     async def count_recent_alerts(self) -> int:
         sql = "SELECT COUNT(*) FROM public.processed_events WHERE alert_sent = TRUE"
@@ -893,6 +917,8 @@ class PostgresDatabase:
         return _record_to_watched_wallet(row) if row is not None else None
 
     async def upsert_watched_wallet(self, wallet: WatchedWallet) -> WatchedWallet:
+        existing = await self.get_watched_wallet(wallet.chain, wallet.wallet_address)
+        target_addr = existing.wallet_address if existing is not None else wallet.wallet_address
         sql = """
             INSERT INTO public.watched_wallets (
                 chain, wallet_address, label, target_tokens,
@@ -915,13 +941,15 @@ class PostgresDatabase:
                       priority_outgoing_threshold, is_active,
                       last_checked_block, created_at, updated_at
         """
-        targets_json = json.dumps(wallet.target_tokens or ["ALL"])
+        targets_json = json.dumps(
+            wallet.target_tokens if wallet.target_tokens is not None else ["ALL"]
+        )
         row = await self._run_with_retry(
             "upsert_watched_wallet",
             lambda c: c.fetchrow(
                 sql,
                 wallet.chain.lower(),
-                wallet.wallet_address,
+                target_addr,
                 wallet.label,
                 targets_json,
                 float(wallet.min_usd_threshold),
@@ -949,7 +977,7 @@ class PostgresDatabase:
         args: list[Any] = []
         for col, val in fields.items():
             if col == "target_tokens":
-                args.append(json.dumps(val or ["ALL"]))
+                args.append(json.dumps(val if val is not None else ["ALL"]))
                 sets.append(f"target_tokens = ${len(args)}::jsonb")
             else:
                 args.append(val)
@@ -1077,6 +1105,20 @@ class PostgresDatabase:
             "mark_wallet_event_alert_sent",
             lambda c: c.execute(sql, bool(alert_sent), event_key),
         )
+
+    async def release_unclaimed_wallet_event(self, event_key: str) -> None:
+        """Release a claimed wallet_events row whose alert failed to enqueue/deliver so it can retry."""
+        sql = "DELETE FROM public.wallet_events WHERE event_key = $1 AND alert_sent = FALSE"
+        try:
+            await self._run_with_retry(
+                "release_unclaimed_wallet_event",
+                lambda c: c.execute(sql, event_key),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to release unclaimed wallet_event for retry",
+                extra={"ctx": {"event_key": event_key, "error": str(exc)}},
+            )
 
     async def list_wallet_events_since(
         self,
@@ -1248,7 +1290,7 @@ class PostgresDatabase:
         return {
             (str(r["chain"]).lower(), str(r["watcher_type"]).lower()): {
                 "last_block": int(r["last_block"] or 0),
-                "updated_at": _to_iso_str(r.get("updated_at")),
+                "updated_at": _to_iso_str(r["updated_at"]),
             }
             for r in (rows or [])
         }
@@ -1460,6 +1502,12 @@ class InMemoryDatabase:
         if key in self._events:
             self._events[key].alert_sent = bool(alert_sent)
 
+    async def release_unclaimed_event(self, tx_hash: str, log_index: int) -> None:
+        key = (tx_hash.lower(), int(log_index))
+        ev = self._events.get(key)
+        if ev is not None and not ev.alert_sent:
+            self._events.pop(key, None)
+
     async def count_recent_alerts(self) -> int:
         return sum(1 for e in self._events.values() if e.alert_sent)
 
@@ -1611,6 +1659,11 @@ class InMemoryDatabase:
     async def mark_wallet_event_alert_sent(self, event_key: str, alert_sent: bool = True) -> None:
         if event_key in self._wallet_events:
             self._wallet_events[event_key].alert_sent = bool(alert_sent)
+
+    async def release_unclaimed_wallet_event(self, event_key: str) -> None:
+        ev = self._wallet_events.get(event_key)
+        if ev is not None and not ev.alert_sent:
+            self._wallet_events.pop(event_key, None)
 
     async def list_wallet_events_since(
         self,

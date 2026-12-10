@@ -2564,6 +2564,465 @@ class TestStrictTargetTokenAndWindowAccuracy(unittest.IsolatedAsyncioTestCase):
             (1, 2, 3),
         )
 
+    async def test_audit_fixes_asyncpg_record_cursor_retention_and_length_cap(self) -> None:
+        # 1. PostgresDatabase.list_chain_cursor_details must work with asyncpg.Record (no .get() method!)
+        now_dt = datetime.now(timezone.utc)
+
+        class _StrictAsyncpgRecord:
+            def __init__(self, data: dict[str, Any]) -> None:
+                self._data = data
+
+            def __getitem__(self, key: str) -> Any:
+                return self._data[key]
+
+        class _CursorConn:
+            async def fetch(self, _sql: str, *_args: Any) -> list[Any]:
+                return [
+                    _StrictAsyncpgRecord(
+                        {
+                            "chain": "ethereum",
+                            "watcher_type": "wallets",
+                            "last_block": 21_500_123,
+                            "updated_at": now_dt,
+                        }
+                    )
+                ]
+
+        class _CursorPool:
+            _closed = False
+
+            @asynccontextmanager
+            async def acquire(self) -> Any:
+                yield _CursorConn()
+
+        pg_db = PostgresDatabase("postgresql://postgres:pass@localhost:5432/postgres")
+        pg_db._pool = _CursorPool()
+        details = await pg_db.list_chain_cursor_details()
+        self.assertIn(("ethereum", "wallets"), details)
+        self.assertEqual(details[("ethereum", "wallets")]["last_block"], 21_500_123)
+        self.assertEqual(details[("ethereum", "wallets")]["updated_at"], now_dt.isoformat())
+
+        # 2. poll_wallets_once & poll_chain_once must NOT advance block cursor when eth_getLogs fails
+        chains = build_default_chains()
+        db = InMemoryDatabase()
+        price_engine = PriceEngine(chains=chains)
+
+        async def _noop(_a: Any) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains, db=db, price_engine=price_engine, alert_callback=_noop
+        )
+        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
+        saved_w = await db.upsert_watched_wallet(
+            WatchedWallet(
+                chain="bsc",
+                wallet_address="0x1234567890123456789012345678901234567890",
+                target_tokens=[usdt_bsc],
+                last_checked_block=1000,
+                is_active=True,
+            )
+        )
+        saved_t = await db.upsert_watched_token(
+            WatchedToken(
+                chain="bsc",
+                token_address="0x1111111111111111111111111111111111111111",
+                symbol="TEST",
+                name="Test Token",
+                pair_address="0x2222222222222222222222222222222222222222",
+                last_checked_block=1000,
+                is_active=True,
+            )
+        )
+
+        async def _failing_logs(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+            raise RPCError("Transient 429 during poll")
+
+        async def _mock_head(_c: str) -> int:
+            return 1050
+
+        monitor.get_latest_block = _mock_head  # type: ignore[method-assign]
+        monitor._get_logs_adaptive = _failing_logs  # type: ignore[method-assign]
+        monitor._reserve_delta_fallback = False
+        await monitor.poll_chain_once("bsc")
+
+        # Cursors MUST stay at 1000 so next poll cycle retries blocks 1001..1050!
+        w_after = await db.get_watched_wallet_by_id(saved_w.id or 1)
+        t_after = await db.get_watched_token_by_id(saved_t.id or 1)
+        assert w_after is not None and t_after is not None
+        self.assertEqual(w_after.last_checked_block, 1000)
+        self.assertEqual(t_after.last_checked_block, 1000)
+        self.assertEqual(await db.get_chain_cursor("bsc", "wallets"), 0)
+        self.assertEqual(await db.get_chain_cursor("bsc", "tokens"), 0)
+
+        # 3. WatchedWallet.from_dict preserves explicit empty target_tokens=[] while None -> ["ALL"]
+        w_empty = WatchedWallet.from_dict(
+            {"chain": "bsc", "wallet_address": "0x" + "1" * 40, "target_tokens": []}
+        )
+        w_none = WatchedWallet.from_dict(
+            {"chain": "bsc", "wallet_address": "0x" + "1" * 40, "target_tokens": None}
+        )
+        self.assertEqual(w_empty.target_tokens, [])
+        self.assertEqual(w_none.target_tokens, ["ALL"])
+
+        # 4. format_live_liquidity_summary_html caps message safely below Telegram's 4096-char limit
+        many_snaps = [
+            LiquiditySnapshot(
+                chain="bsc",
+                token_address=f"0x{i:040x}",
+                symbol=f"TOK{i}",
+                name=f"Token {i}",
+                decimals=18,
+                pair_address=f"0x{(i + 100):040x}",
+                dex_name="PancakeSwap V2",
+                quote_symbol="WBNB",
+                quote_reserve=Decimal("10"),
+                token_reserve=Decimal("100000"),
+                total_liquidity_usd=Decimal("1000"),
+                token_price_usd=Decimal("0.01"),
+            )
+            for i in range(45)
+        ]
+        summary_html = format_live_liquidity_summary_html(many_snaps, {}, chains)
+        self.assertLessEqual(len(summary_html), 4096)
+        self.assertIn("more token(s)", summary_html)
+        self.assertIn("$45,000.00", summary_html)
+
+
+class TestAlertDeliveryResilience(unittest.IsolatedAsyncioTestCase):
+    async def test_dedup_released_when_alert_delivery_fails_and_retried_cleanly(self) -> None:
+        """If alert callback fails or returns False, dedup claim is released so next poll retries."""
+        chains = build_default_chains()
+        bsc = chains["bsc"]
+        db = InMemoryDatabase(admin_id=100, alert_chat_id=100)
+        await db.update_bot_config(priority_outgoing_enabled=True, priority_outgoing_min_usd=100.0)
+
+        wallet_attempts = 0
+        delivered_wallet_alerts: list[WalletAlert] = []
+
+        async def _flaky_wallet_cb(alert: WalletAlert) -> bool:
+            nonlocal wallet_attempts
+            wallet_attempts += 1
+            if wallet_attempts == 1:
+                return False  # Simulate transient failure
+            if wallet_attempts == 2:
+                raise RuntimeError("transient transport error")
+            delivered_wallet_alerts.append(alert)
+            return True
+
+        liq_attempts = 0
+        delivered_liq_alerts: list[LiquidityAlert] = []
+
+        async def _flaky_liq_cb(alert: LiquidityAlert) -> bool:
+            nonlocal liq_attempts
+            liq_attempts += 1
+            if liq_attempts == 1:
+                return False
+            delivered_liq_alerts.append(alert)
+            return True
+
+        price_engine = PriceEngine(chains=chains)
+        monitor = Web3LiquidityMonitor(
+            chains=chains,
+            db=db,
+            price_engine=price_engine,
+            alert_callback=_flaky_liq_cb,
+            wallet_alert_callback=_flaky_wallet_cb,
+        )
+
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+
+        async def _mock_blk_ts(_c: str, _b: int) -> int:
+            return now_ts
+
+        monitor.get_block_timestamp = _mock_blk_ts  # type: ignore[method-assign]
+
+        # 1. Wallet Priority Outgoing (>$100) fails twice -> released -> succeeds on 3rd -> deduped on 4th
+        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
+        target_wallet = "0x1111111111111111111111111111111111111111"
+        other_addr = "0x2222222222222222222222222222222222222222"
+        wallet = WatchedWallet(
+            id=1,
+            chain="bsc",
+            wallet_address=target_wallet,
+            target_tokens=[usdt_bsc],
+            min_usd_threshold=100.0,
+            priority_outgoing_enabled=True,
+            is_active=True,
+        )
+        out_log = {
+            "address": usdt_bsc,
+            "topics": [
+                TOPIC_TRANSFER,
+                encode_topic_address(target_wallet),
+                encode_topic_address(other_addr),
+            ],
+            "data": "0x" + _encode_uint256(250 * 10**18),
+            "transactionHash": "0x" + "7" * 64,
+            "logIndex": "0x3",
+            "blockNumber": "0x500",
+        }
+        await monitor._handle_wallet_transfer_log(bsc, out_log, [wallet])  # fails (False) -> released
+        await monitor._handle_wallet_transfer_log(bsc, out_log, [wallet])  # raises -> released
+        await monitor._handle_wallet_transfer_log(bsc, out_log, [wallet])  # succeeds -> marked sent
+        await monitor._handle_wallet_transfer_log(bsc, out_log, [wallet])  # deduplicated!
+        self.assertEqual(len(delivered_wallet_alerts), 1)
+        self.assertTrue(delivered_wallet_alerts[0].is_priority_outgoing)
+
+        # 2. Liquidity Mint alert fails once -> released -> succeeds on 2nd -> deduped on 3rd
+        token_addr = "0x3333333333333333333333333333333333333333"
+        pair_addr = "0x4444444444444444444444444444444444444444"
+        tok = WatchedToken(
+            id=1,
+            chain="bsc",
+            token_address=token_addr,
+            symbol="SAFE",
+            name="Safe Token",
+            decimals=18,
+            pair_address=pair_addr,
+            min_usd_threshold=100.0,
+            is_active=True,
+        )
+
+        async def _mock_eth_call(_c: str, to: str, calldata: str) -> str:
+            if calldata == "0x0dfe1681":  # token0
+                return "0x" + encode_address_word(token_addr)
+            if calldata == "0xd21220a7":  # token1 (USDT)
+                return "0x" + encode_address_word(usdt_bsc)
+            if calldata == "0x0902f1ac":  # getReserves
+                return (
+                    "0x"
+                    + _encode_uint256(10_000 * 10**18)
+                    + _encode_uint256(5_000 * 10**18)
+                    + _encode_uint256(1)
+                )
+            return "0x"
+
+        monitor._eth_call = _mock_eth_call  # type: ignore[method-assign]
+        mint_log = {
+            "address": pair_addr,
+            "topics": [TOPIC_MINT_V2, encode_topic_address(other_addr)],
+            "data": "0x" + _encode_uint256(1000 * 10**18) + _encode_uint256(500 * 10**18),
+            "transactionHash": "0x" + "8" * 64,
+            "logIndex": "0x1",
+            "blockNumber": "0x501",
+        }
+        await monitor._handle_mint_log(bsc, mint_log, [tok])  # fails (False) -> released
+        await monitor._handle_mint_log(bsc, mint_log, [tok])  # succeeds -> marked sent
+        await monitor._handle_mint_log(bsc, mint_log, [tok])  # deduplicated!
+        self.assertEqual(len(delivered_liq_alerts), 1)
+        self.assertEqual(delivered_liq_alerts[0].token_symbol, "SAFE")
+
+    async def test_transient_price_outage_preserves_erc20_and_native_alerts_for_retry(self) -> None:
+        """Transient $0 price outages must NOT permanently consume ERC-20 transfers or overwrite native baselines."""
+        chains = build_default_chains()
+        bsc = chains["bsc"]
+        db = InMemoryDatabase(admin_id=100, alert_chat_id=100)
+        delivered: list[WalletAlert] = []
+
+        async def _capture(a: WalletAlert) -> bool:
+            delivered.append(a)
+            return True
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        price_engine = PriceEngine(chains=chains)
+        current_prices = {"cake": Decimal("0"), "bnb": Decimal("0")}
+
+        async def _mock_quote_price(_c: str, _addr: str) -> Decimal:
+            return current_prices["cake"]
+
+        async def _mock_native_price(_c: str) -> Decimal:
+            return current_prices["bnb"]
+
+        price_engine.get_quote_token_price_usd = _mock_quote_price  # type: ignore[method-assign]
+        price_engine.get_native_price_usd = _mock_native_price  # type: ignore[method-assign]
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains,
+            db=db,
+            price_engine=price_engine,
+            alert_callback=_noop,
+            wallet_alert_callback=_capture,
+        )
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+
+        async def _mock_blk_ts(_c: str, _b: int) -> int:
+            return now_ts
+
+        monitor.get_block_timestamp = _mock_blk_ts  # type: ignore[method-assign]
+
+        cake_addr = "0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82"
+        wallet_addr = "0x5555555555555555555555555555555555555555"
+        other_addr = "0x6666666666666666666666666666666666666666"
+        wallet = WatchedWallet(
+            id=1,
+            chain="bsc",
+            wallet_address=wallet_addr,
+            target_tokens=[cake_addr, "NATIVE"],
+            min_usd_threshold=100.0,
+            priority_outgoing_enabled=True,
+            is_active=True,
+        )
+
+        # Establish native baseline while BNB price is healthy ($600)
+        current_prices["bnb"] = Decimal("600")
+        native_bal = 10 * 10**18
+
+        async def _mock_bal(_c: str, _a: str) -> int:
+            return native_bal
+
+        monitor.get_native_balance = _mock_bal  # type: ignore[method-assign]
+        await monitor._check_wallet_native_balances(bsc, [wallet], 600)
+
+        # Now both CAKE and BNB prices drop to $0 (transient API outage) while transfers happen!
+        current_prices["cake"] = Decimal("0")
+        current_prices["bnb"] = Decimal("0")
+        native_bal = 12 * 10**18  # +2 BNB ($1,200)
+
+        cake_log = {
+            "address": cake_addr,
+            "topics": [
+                TOPIC_TRANSFER,
+                encode_topic_address(other_addr),
+                encode_topic_address(wallet_addr),
+            ],
+            "data": "0x" + _encode_uint256(500 * 10**18),
+            "transactionHash": "0x" + "9" * 64,
+            "logIndex": "0x0",
+            "blockNumber": "0x601",
+        }
+        await monitor._handle_wallet_transfer_log(bsc, cake_log, [wallet])
+        await monitor._check_wallet_native_balances(bsc, [wallet], 601)
+        self.assertEqual(len(delivered), 0)
+
+        # Price API recovers -> next poll delivers BOTH alerts cleanly!
+        current_prices["cake"] = Decimal("3")  # 500 CAKE * $3 = $1,500
+        current_prices["bnb"] = Decimal("600")  # +2 BNB * $600 = $1,200
+        await monitor._handle_wallet_transfer_log(bsc, cake_log, [wallet])
+        await monitor._check_wallet_native_balances(bsc, [wallet], 602)
+        self.assertEqual(len(delivered), 2)
+        self.assertEqual({a.token_symbol for a in delivered}, {"TKN-0E09", "BNB"})
+
+    async def test_telegram_queue_buffers_during_restart_retries_transient_and_survives_db_blip(
+        self,
+    ) -> None:
+        """Priority queue buffers when _app is None, retries RetryAfter/timeouts without stalling, and survives DB blips."""
+        from bot.telegram_admin import RetryAfter
+
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=1001,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=1001)
+        await db.upsert_bot_user(chat_id=2001, username="u1", first_name="U1", is_active=True)
+        await db.upsert_bot_user(chat_id=2002, username="u2", first_name="U2", is_active=True)
+        await db.upsert_bot_user(chat_id=2003, username="u3", first_name="U3", is_active=True)
+
+        watchdog = WatchdogSupervisor(db=db)
+        price_engine = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=settings.chains, db=db, price_engine=price_engine, alert_callback=_noop
+        )
+        bot = TelegramAdminBot(settings=settings, db=db, monitor=monitor, watchdog=watchdog)
+        bot._send_timeout_seconds = 0.08
+        bot._retry_base_delay_seconds = 0.05
+
+        # Prime cached recipient list once, then simulate a transient DB failure on get_bot_config & list_active_bot_users
+        primed = await bot._build_broadcast_recipients(include_all_admins=True)
+        self.assertEqual(len(primed), 4)
+
+        async def _broken_db(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("transient DB outage")
+
+        db.get_bot_config = _broken_db  # type: ignore[method-assign]
+        db.list_active_bot_users = _broken_db  # type: ignore[method-assign]
+
+        prio_alert = WalletAlert(
+            direction="OUT",
+            is_priority_outgoing=True,
+            chain="ethereum",
+            chain_name="Ethereum",
+            wallet_address="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            wallet_label="Treasury",
+            counterparty="0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            token_symbol="USDT",
+            token_name="Tether USD",
+            token_address="0xdAC17F958D2ee523a2206206994597C13D831ec7",
+            amount=Decimal("250"),
+            amount_usd=Decimal("250"),
+            threshold_usd=100.0,
+            tx_hash="0x" + "d" * 64,
+            log_index=0,
+            block_number=21_500_000,
+            block_timestamp="2026-12-10T06:00:00+00:00",
+            explorer_url="https://etherscan.io",
+        )
+
+        # 1. While bot._app is None (restarting), alert MUST be buffered in queue (not dropped!) even during DB blip!
+        bot._app = None
+        buffered_ok = await bot.send_wallet_alert(prio_alert)
+        self.assertTrue(buffered_ok)
+        self.assertEqual(bot._alert_queue.qsize(), 1)
+
+        # 2. Attach Telegram app with mixed transient failures:
+        #    - 1001: succeeds immediately
+        #    - 2001: RetryAfter(0.05) twice, then succeeds!
+        #    - 2002: hangs (triggers 0.08s socket timeout) 3 times on round 0 -> succeeds on delayed retry round 1!
+        #    - 2003: permanent Forbidden -> deactivated, never retried!
+        attempts_by_chat: dict[int, int] = {}
+        delivered_chats: list[int] = []
+
+        class _FlakyTelegramBot:
+            async def send_message(self, *, chat_id: int, text: str, **_kw: Any) -> None:
+                attempts_by_chat[chat_id] = attempts_by_chat.get(chat_id, 0) + 1
+                cnt = attempts_by_chat[chat_id]
+                if chat_id == 2001 and cnt <= 2:
+                    raise RetryAfter(0.05)
+                if chat_id == 2002 and cnt <= 3:
+                    await asyncio.sleep(5.0)  # triggers _send_timeout_seconds=0.08
+                if chat_id == 2003:
+                    raise Exception("Forbidden: bot was blocked by the user")
+                delivered_chats.append(chat_id)
+
+        class _FakeApp:
+            bot = _FlakyTelegramBot()
+
+        bot._queue_worker_task = asyncio.create_task(bot._run_alert_queue_worker())
+        await asyncio.sleep(0.05)
+        bot._app = _FakeApp()
+
+        # Wait until initial delivery + delayed retry for 2002 complete cleanly
+        deadline = asyncio.get_running_loop().time() + 4.0
+        while set(delivered_chats) != {1001, 2001, 2002} and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+
+        bot._queue_worker_task.cancel()
+        try:
+            await bot._queue_worker_task
+        except asyncio.CancelledError:
+            pass
+        for t in list(bot._broadcast_tasks):
+            t.cancel()
+        if bot._broadcast_tasks:
+            await asyncio.gather(*bot._broadcast_tasks, return_exceptions=True)
+
+        self.assertEqual(sorted(delivered_chats), [1001, 2001, 2002])
+        self.assertEqual(attempts_by_chat[2003], 1)  # Permanent Forbidden never retried
+        u3 = await db.get_bot_user(2003)
+        assert u3 is not None
+        self.assertFalse(u3.is_active)
+
+        # Internal owner alerts remain muted by default
+        self.assertFalse(await bot.send_owner_alert("Internal watchdog warning"))
+
 
 if __name__ == "__main__":
     unittest.main()

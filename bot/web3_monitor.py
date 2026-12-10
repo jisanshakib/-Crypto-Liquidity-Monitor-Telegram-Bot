@@ -573,6 +573,7 @@ class Web3LiquidityMonitor:
         self._last_known_quote_reserves: dict[tuple[str, str], Decimal] = {}
         self._recent_mint_blocks: dict[tuple[str, str], int] = {}
         self._last_known_native_balances: dict[tuple[str, str], int] = {}
+        self._last_bot_config: Optional[Any] = None
 
         # Register Chainlink on-chain oracle callback in PriceEngine
         self._price_engine.set_onchain_oracle(self.fetch_chainlink_price)
@@ -1267,9 +1268,73 @@ class Web3LiquidityMonitor:
                 dexscreener_chain=chain.dexscreener_chain,
                 min_usd_threshold=tok.min_usd_threshold,
             )
+            await self._dispatch_liquidity_alert_safe(alert, tx_hash, log_index)
+
+    async def _dispatch_liquidity_alert_safe(
+        self, alert: LiquidityAlert, tx_hash: str, log_index: int
+    ) -> bool:
+        """Dispatch a liquidity alert; release dedup claim if delivery/enqueuing fails so it can retry."""
+        try:
             sent = await self._alert_callback(alert)
-            if sent:
+        except Exception as exc:
+            logger.warning(
+                "Liquidity alert callback raised; releasing dedup claim for retry",
+                extra={"ctx": {"chain": alert.chain, "tx_hash": tx_hash, "error": str(exc)[:160]}},
+            )
+            if hasattr(self._db, "release_unclaimed_event"):
+                await self._db.release_unclaimed_event(tx_hash, log_index)
+            return False
+
+        if sent:
+            try:
                 await self._db.mark_event_alert_sent(tx_hash, log_index, True)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to mark processed_event alert_sent=True",
+                    extra={"ctx": {"tx_hash": tx_hash, "error": str(exc)[:120]}},
+                )
+            return True
+
+        logger.warning(
+            "Liquidity alert not accepted for delivery; releasing dedup claim for retry",
+            extra={"ctx": {"chain": alert.chain, "symbol": alert.token_symbol, "tx_hash": tx_hash}},
+        )
+        if hasattr(self._db, "release_unclaimed_event"):
+            await self._db.release_unclaimed_event(tx_hash, log_index)
+        return False
+
+    async def _dispatch_wallet_alert_safe(self, alert: WalletAlert, event_key: str) -> bool:
+        """Dispatch a wallet alert; release dedup claim if delivery/enqueuing fails so it can retry."""
+        if self._wallet_alert_callback is None:
+            return False
+        try:
+            sent = await self._wallet_alert_callback(alert)
+        except Exception as exc:
+            logger.warning(
+                "Wallet alert callback raised; releasing dedup claim for retry",
+                extra={"ctx": {"chain": alert.chain, "event_key": event_key, "error": str(exc)[:160]}},
+            )
+            if hasattr(self._db, "release_unclaimed_wallet_event"):
+                await self._db.release_unclaimed_wallet_event(event_key)
+            return False
+
+        if sent:
+            try:
+                await self._db.mark_wallet_event_alert_sent(event_key, True)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to mark wallet_event alert_sent=True",
+                    extra={"ctx": {"event_key": event_key, "error": str(exc)[:120]}},
+                )
+            return True
+
+        logger.warning(
+            "Wallet alert not accepted for delivery; releasing dedup claim for retry",
+            extra={"ctx": {"chain": alert.chain, "wallet": alert.wallet_address, "event_key": event_key}},
+        )
+        if hasattr(self._db, "release_unclaimed_wallet_event"):
+            await self._db.release_unclaimed_wallet_event(event_key)
+        return False
 
 
     async def _handle_mint_log(
@@ -1323,6 +1388,33 @@ class Web3LiquidityMonitor:
                 fallback_tok_price = await self._price_engine.get_token_price_usd(
                     chain.key, tok.token_address
                 )
+            # Retry price resolution once after invalidating cache before giving up
+            if quote_price <= 0 and fallback_tok_price <= 0 and (
+                added_quote_human > 0 or added_tok_human > 0
+            ):
+                self._price_engine.invalidate_cache(f"native:{chain.coingecko_native_id}")
+                self._price_engine.invalidate_cache(
+                    f"token:{chain.key}:{info.quote_address.lower()}"
+                )
+                quote_price = await self._price_engine.get_quote_token_price_usd(
+                    chain.key, info.quote_address
+                )
+                if quote_price <= 0:
+                    fallback_tok_price = await self._price_engine.get_token_price_usd(
+                        chain.key, tok.token_address
+                    )
+                if quote_price <= 0 and fallback_tok_price <= 0 and tok.min_usd_threshold > 0:
+                    logger.warning(
+                        "Skipping Mint dedup claim due to transient USD price unavailability; will retry",
+                        extra={
+                            "ctx": {
+                                "chain": chain.key,
+                                "symbol": tok.symbol,
+                                "tx_hash": tx_hash,
+                            }
+                        },
+                    )
+                    continue
 
             total_pool_usd, implied_tok_price = calculate_pool_liquidity_usd(
                 token_reserve_human=res_tok_human,
@@ -1392,16 +1484,24 @@ class Web3LiquidityMonitor:
                 dexscreener_chain=chain.dexscreener_chain,
                 min_usd_threshold=tok.min_usd_threshold,
             )
-            sent = await self._alert_callback(alert)
-            if sent:
-                await self._db.mark_event_alert_sent(tx_hash, log_index, True)
+            await self._dispatch_liquidity_alert_safe(alert, tx_hash, log_index)
 
     # -------------------------------------------------------------------------
     # Target Wallet / Contract Transfer & Native Balance Monitoring
     # -------------------------------------------------------------------------
     async def _get_effective_priority_rule(self, wallet: WatchedWallet) -> tuple[bool, float]:
-        """Resolve `(enabled, threshold_usd)` for Priority Outgoing Alerts on `wallet`."""
-        cfg = await self._db.get_bot_config()
+        """Resolve `(enabled, threshold_usd)` for Priority Outgoing Alerts with DB-blip fallback."""
+        cfg = self._last_bot_config
+        try:
+            fresh_cfg = await self._db.get_bot_config()
+            if fresh_cfg is not None:
+                cfg = fresh_cfg
+                self._last_bot_config = fresh_cfg
+        except Exception as exc:
+            logger.warning(
+                "Transient DB error loading bot_config for priority rule; using cached/fallback",
+                extra={"ctx": {"error": str(exc)[:120]}},
+            )
         global_enabled = cfg.priority_outgoing_enabled if cfg else True
         global_min_usd = cfg.priority_outgoing_min_usd if cfg else wallet.min_usd_threshold
 
@@ -1493,12 +1593,39 @@ class Web3LiquidityMonitor:
 
         amount_human = raw_to_human(raw_val, asset.decimals)
         price_usd = await self._price_engine.get_quote_token_price_usd(chain.key, token_addr)
+        if price_usd <= 0 and raw_val > 0:
+            # Retry once after invalidating cache in case of transient price API hiccup
+            self._price_engine.invalidate_cache(f"token:{chain.key}:{token_lower}")
+            if token_lower == chain.wrapped_native.lower():
+                self._price_engine.invalidate_cache(f"native:{chain.coingecko_native_id}")
+            price_usd = await self._price_engine.get_quote_token_price_usd(chain.key, token_addr)
         amount_usd = amount_human * price_usd if price_usd > 0 else Decimal("0")
         ts_iso = await self._get_block_timestamp_iso(chain.key, block_number)
 
         for wallet, direction, counterparty in matched:
             event_key = f"{tx_hash}:{log_index}:{wallet.wallet_address.lower()}:{direction}"
             prio_enabled, prio_threshold = await self._get_effective_priority_rule(wallet)
+
+            # Never permanently consume a non-zero transfer as $0 when USD pricing is transiently unavailable
+            needs_price = (
+                (direction == "IN" and float(wallet.min_usd_threshold) > 0)
+                or (direction == "OUT" and prio_enabled and float(prio_threshold) > 0)
+            )
+            if price_usd <= 0 and raw_val > 0 and needs_price:
+                logger.warning(
+                    "Skipping wallet transfer dedup claim due to transient USD price unavailability; will retry",
+                    extra={
+                        "ctx": {
+                            "chain": chain.key,
+                            "wallet": wallet.wallet_address,
+                            "symbol": asset.symbol,
+                            "direction": direction,
+                            "tx_hash": tx_hash,
+                        }
+                    },
+                )
+                continue
+
             is_prio_out = (
                 direction == "OUT"
                 and prio_enabled
@@ -1551,9 +1678,7 @@ class Web3LiquidityMonitor:
                     block_timestamp=ts_iso,
                     explorer_url=chain.explorer_url,
                 )
-                sent = await self._wallet_alert_callback(alert)
-                if sent:
-                    await self._db.mark_wallet_event_alert_sent(event_key, True)
+                await self._dispatch_wallet_alert_safe(alert, event_key)
 
     async def _check_wallet_native_balances(
         self,
@@ -1571,6 +1696,11 @@ class Web3LiquidityMonitor:
             return
 
         native_price = await self._price_engine.get_native_price_usd(chain.key)
+        if native_price <= 0:
+            # Retry once after invalidating native price cache
+            self._price_engine.invalidate_cache(f"native:{chain.coingecko_native_id}")
+            native_price = await self._price_engine.get_native_price_usd(chain.key)
+
         ts_iso = await self._get_block_timestamp_iso(chain.key, latest_block)
         sem = asyncio.Semaphore(6)
 
@@ -1580,10 +1710,24 @@ class Web3LiquidityMonitor:
                 try:
                     cur_wei = await self.get_native_balance(chain.key, wallet.wallet_address)
                     prev_wei = self._last_known_native_balances.get(cache_key)
-                    self._last_known_native_balances[cache_key] = cur_wei
 
-                    if prev_wei is None or cur_wei == prev_wei:
+                    if prev_wei is None:
+                        # Always record initial baseline even if native price is transiently unavailable
+                        self._last_known_native_balances[cache_key] = cur_wei
                         return
+
+                    if cur_wei == prev_wei:
+                        return
+
+                    if native_price <= 0:
+                        # Preserve prev_wei baseline so deltas during transient price outages are NEVER lost
+                        logger.warning(
+                            "Deferring native balance delta alert due to unavailable USD price; preserving baseline",
+                            extra={"ctx": {"chain": chain.key, "wallet": wallet.wallet_address}},
+                        )
+                        return
+
+                    self._last_known_native_balances[cache_key] = cur_wei
 
                     delta_wei = cur_wei - prev_wei
                     direction = "IN" if delta_wei > 0 else "OUT"
@@ -1653,9 +1797,10 @@ class Web3LiquidityMonitor:
                             block_timestamp=ts_iso,
                             explorer_url=chain.explorer_url,
                         )
-                        sent = await self._wallet_alert_callback(alert)
-                        if sent:
-                            await self._db.mark_wallet_event_alert_sent(event_key, True)
+                        delivered = await self._dispatch_wallet_alert_safe(alert, event_key)
+                        if not delivered:
+                            # Roll back baseline so the next poll pass retries this native alert
+                            self._last_known_native_balances[cache_key] = prev_wei
                 except Exception as exc:
                     logger.debug(
                         "Native wallet balance check error (isolated)",
@@ -1717,6 +1862,7 @@ class Web3LiquidityMonitor:
         target_erc20s = sorted(target_erc20_set)
         padded_wallets = [encode_topic_address(w.wallet_address) for w in erc20_wallets]
 
+        poll_ok = True
         if target_erc20s and padded_wallets:
             in_res, out_res = await asyncio.gather(
                 self._get_logs_adaptive(
@@ -1736,8 +1882,9 @@ class Web3LiquidityMonitor:
                 return_exceptions=True,
             )
             if isinstance(in_res, Exception):
+                poll_ok = False
                 logger.warning(
-                    "Wallet incoming ERC-20 poll failed",
+                    "Wallet incoming ERC-20 poll failed; retaining block cursor for retry",
                     extra={"ctx": {"chain": chain.key, "error": str(in_res)}},
                 )
             else:
@@ -1745,21 +1892,23 @@ class Web3LiquidityMonitor:
                     await self._handle_wallet_transfer_log(chain, log, wallets)
 
             if isinstance(out_res, Exception):
+                poll_ok = False
                 logger.warning(
-                    "Wallet outgoing ERC-20 poll failed",
+                    "Wallet outgoing ERC-20 poll failed; retaining block cursor for retry",
                     extra={"ctx": {"chain": chain.key, "error": str(out_res)}},
                 )
             else:
                 for log in out_res:
                     await self._handle_wallet_transfer_log(chain, log, wallets)
 
-        active_ids = [w.id for w in wallets if w.id is not None]
-        if active_ids:
-            await self._db.update_wallet_last_checked_block(active_ids, head)
-        try:
-            await self._db.set_chain_cursor(chain.key, "wallets", head)
-        except Exception:
-            pass
+        if poll_ok:
+            active_ids = [w.id for w in wallets if w.id is not None]
+            if active_ids:
+                await self._db.update_wallet_last_checked_block(active_ids, head)
+            try:
+                await self._db.set_chain_cursor(chain.key, "wallets", head)
+            except Exception:
+                pass
         return head
 
     # -------------------------------------------------------------------------
@@ -2018,24 +2167,26 @@ class Web3LiquidityMonitor:
                             block_number=blk,
                             block_timestamp=ts_iso,
                         )
-                        event_key = f"{tx_hash}:{log_idx}:{norm_wallet.lower()}:{direction}"
-                        backfill_events[event_key] = WalletEvent(
-                            event_key=event_key,
-                            tx_hash=tx_hash,
-                            log_index=log_idx,
-                            chain=chain.key,
-                            wallet_address=norm_wallet,
-                            direction=direction,
-                            counterparty=counterparty,
-                            token_symbol=asset.symbol,
-                            token_address=t_addr,
-                            amount=float(amt),
-                            amount_usd=float(usd),
-                            block_number=blk,
-                            block_timestamp=ts_iso,
-                            alert_sent=True,
-                            is_priority_outgoing=False,
-                        )
+                        # Only backfill events older than 120s so historical backfill never races with live alerts
+                        if est_ts <= now_ts - 120:
+                            event_key = f"{tx_hash}:{log_idx}:{norm_wallet.lower()}:{direction}"
+                            backfill_events[event_key] = WalletEvent(
+                                event_key=event_key,
+                                tx_hash=tx_hash,
+                                log_index=log_idx,
+                                chain=chain.key,
+                                wallet_address=norm_wallet,
+                                direction=direction,
+                                counterparty=counterparty,
+                                token_symbol=asset.symbol,
+                                token_address=t_addr,
+                                amount=float(amt),
+                                amount_usd=float(usd),
+                                block_number=blk,
+                                block_timestamp=ts_iso,
+                                alert_sent=True,
+                                is_priority_outgoing=False,
+                            )
                     except Exception:
                         continue
 
@@ -2726,9 +2877,10 @@ class Web3LiquidityMonitor:
                         dexscreener_chain=chain.dexscreener_chain,
                         min_usd_threshold=tok.min_usd_threshold,
                     )
-                    sent = await self._alert_callback(alert)
-                    if sent:
-                        await self._db.mark_event_alert_sent(synthetic_tx, 0, True)
+                    sent = await self._dispatch_liquidity_alert_safe(alert, synthetic_tx, 0)
+                    if not sent:
+                        # Roll back last known reserve so the next poll pass retries if delivery failed
+                        self._last_known_quote_reserves[cache_key] = prev_quote
                 except Exception as exc:
                     logger.debug(
                         "Reserve-delta fallback error (isolated)",
@@ -2788,9 +2940,11 @@ class Web3LiquidityMonitor:
             pair_res, mint_res = await asyncio.gather(
                 _fetch_pairs(), _fetch_mints(), return_exceptions=True
             )
+            tokens_poll_ok = True
             if isinstance(pair_res, Exception):
+                tokens_poll_ok = False
                 logger.warning(
-                    "Factory PairCreated poll failed",
+                    "Factory PairCreated poll failed; retaining block cursor for retry",
                     extra={"ctx": {"chain": chain.key, "error": str(pair_res)}},
                 )
             else:
@@ -2798,8 +2952,9 @@ class Web3LiquidityMonitor:
                     await self._process_log(chain, log, watched)
 
             if isinstance(mint_res, Exception):
+                tokens_poll_ok = False
                 logger.warning(
-                    "Pair Mint poll failed",
+                    "Pair Mint poll failed; retaining block cursor for retry",
                     extra={"ctx": {"chain": chain.key, "error": str(mint_res)}},
                 )
             else:
@@ -2809,13 +2964,14 @@ class Web3LiquidityMonitor:
             if self._reserve_delta_fallback and pair_addrs:
                 await self._check_reserve_delta_fallback(chain, watched, safe_head)
 
-            active_ids = [t.id for t in watched if t.id is not None]
-            if active_ids:
-                await self._db.update_last_checked_block(active_ids, safe_head)
-            try:
-                await self._db.set_chain_cursor(chain.key, "tokens", safe_head)
-            except Exception:
-                pass
+            if tokens_poll_ok:
+                active_ids = [t.id for t in watched if t.id is not None]
+                if active_ids:
+                    await self._db.update_last_checked_block(active_ids, safe_head)
+                try:
+                    await self._db.set_chain_cursor(chain.key, "tokens", safe_head)
+                except Exception:
+                    pass
 
         async def _poll_wallets() -> None:
             if not wallets:

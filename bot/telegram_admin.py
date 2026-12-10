@@ -1104,38 +1104,45 @@ class TelegramAdminBot:
         )
 
     # -------------------------------------------------------------------------
-    # Menu Builders (Role-Aware)
+    # Menu Builders (Role-Aware Structured Inline Keyboard Grids)
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _chunk_buttons(buttons: list[Any], cols: int = 2) -> list[list[Any]]:
+        """Arrange inline buttons into balanced rows of at most `cols` columns."""
+        step = max(1, int(cols))
+        return [buttons[i : i + step] for i in range(0, len(buttons), step)]
+
     def _main_menu_keyboard(self, *, is_owner: bool) -> Any:
-        rows = [
+        rows: list[list[Any]] = [
             [
-                InlineKeyboardButton("➕ Add Token", callback_data="menu:add"),
-                InlineKeyboardButton("📋 Manage Watchlist", callback_data="menu:watchlist:0"),
+                InlineKeyboardButton("💧 Liquidity & Tokens", callback_data="menu:sec_tokens"),
+                InlineKeyboardButton("🎯 Target Wallets", callback_data="menu:sec_wallets"),
             ],
             [
-                InlineKeyboardButton("👛 Add Wallet", callback_data="menu:add_wallet"),
-                InlineKeyboardButton("🎯 Target Wallets", callback_data="menu:wallets:0"),
-            ],
-            [
-                InlineKeyboardButton("📊 Live Liquidity (All)", callback_data="menu:live_all"),
-                InlineKeyboardButton("🔎 Quick Live Check", callback_data="menu:quick_check"),
-            ],
-            [
-                InlineKeyboardButton("⚙️ Bot & Alert Settings", callback_data="menu:settings"),
+                InlineKeyboardButton("⚙️ Alerts & Settings", callback_data="menu:settings"),
                 InlineKeyboardButton("🩺 System Health", callback_data="menu:health"),
             ],
         ]
+        admin_tools_row: list[Any] = []
         if self._nfxcf_monitor is not None:
-            rows.append([InlineKeyboardButton("📊 nFXCF কাউন্টার (Plume FALX)", callback_data="nfxcf:count")])
+            admin_tools_row.append(
+                InlineKeyboardButton("📊 nFXCF Counter", callback_data="nfxcf:count")
+            )
         if is_owner:
-            rows.append([InlineKeyboardButton("👑 Manage Admins", callback_data="adm:list")])
+            admin_tools_row.append(
+                InlineKeyboardButton("👑 Manage Admins", callback_data="adm:list")
+            )
+        if admin_tools_row:
+            rows.append(admin_tools_row)
         return InlineKeyboardMarkup(rows)
 
     def _public_user_keyboard(self, *, is_active: bool) -> Any:
-        toggle_label = "🔕 Pause Liquidity Alerts" if is_active else "🔔 Resume Liquidity Alerts"
+        toggle_label = "🔕 Pause Alerts" if is_active else "🔔 Resume Alerts"
         rows = [
-            [InlineKeyboardButton(toggle_label, callback_data="usr:toggle")],
-            [InlineKeyboardButton("🔄 Refresh Status", callback_data="usr:status")],
+            [
+                InlineKeyboardButton(toggle_label, callback_data="usr:toggle"),
+                InlineKeyboardButton("🔄 Refresh Status", callback_data="usr:status"),
+            ]
         ]
         return InlineKeyboardMarkup(rows)
 
@@ -1166,22 +1173,22 @@ class TelegramAdminBot:
             ]
         )
 
-    def _chain_selector_keyboard(self, prefix: str) -> Any:
-        rows: list[list[Any]] = []
-        row: list[Any] = []
-        for key, chain in self._settings.chains.items():
-            row.append(
-                InlineKeyboardButton(
-                    f"⛓️ {chain.name}",
-                    callback_data=f"{prefix}:{key}",
-                )
-            )
-            if len(row) == 2:
-                rows.append(row)
-                row = []
-        if row:
-            rows.append(row)
-        rows.append([InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")])
+    def _chain_selector_keyboard(
+        self,
+        prefix: str,
+        *,
+        back_callback: str = "menu:home",
+        back_label: str = "⬅️ Main Menu",
+    ) -> Any:
+        chain_buttons = [
+            InlineKeyboardButton(f"⛓️ {chain.name}", callback_data=f"{prefix}:{key}")
+            for key, chain in self._settings.chains.items()
+        ]
+        rows = self._chunk_buttons(chain_buttons, cols=2)
+        nav_row = [InlineKeyboardButton(back_label, callback_data=back_callback)]
+        if back_callback != "menu:home":
+            nav_row.append(InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home"))
+        rows.append(nav_row)
         return InlineKeyboardMarkup(rows)
 
     async def _render_main_menu_text(self, *, is_owner: bool) -> str:
@@ -1586,13 +1593,15 @@ class TelegramAdminBot:
             lines.append("<i>No delegated Admins added yet.</i>")
         else:
             lines.append("<b>Delegated Admins:</b>")
+            revoke_buttons: list[Any] = []
             for adm in admins:
                 lbl = f" — {esc(adm.label)}" if adm.label else ""
                 lines.append(f"• 🛡️ <code>{adm.user_id}</code>{lbl}")
-                btn_label = f"🗑️ Revoke {adm.label or adm.user_id}"
-                rows.append(
-                    [InlineKeyboardButton(btn_label[:48], callback_data=f"adm:delask:{adm.user_id}")]
+                btn_label = f"🗑️ {adm.label or adm.user_id}"
+                revoke_buttons.append(
+                    InlineKeyboardButton(btn_label[:32], callback_data=f"adm:delask:{adm.user_id}")
                 )
+            rows.extend(self._chunk_buttons(revoke_buttons, cols=2))
 
         rows.append(
             [
@@ -1602,13 +1611,73 @@ class TelegramAdminBot:
         )
         return "\n".join(lines), InlineKeyboardMarkup(rows)
 
+    async def _build_tokens_hub_view(self) -> tuple[str, Any]:
+        """Focused Liquidity & Token Monitoring sub-menu."""
+        tokens = await self._db.list_watched_tokens()
+        active_tokens = sum(1 for t in tokens if t.is_active)
+        with_pool = sum(1 for t in tokens if t.pair_address)
+        cfg = await self._db.get_bot_config()
+        default_min = cfg.default_min_usd if cfg else self._settings.default_min_usd
+        chains_str = ", ".join(c.name for c in self._settings.chains.values())
+        text = (
+            "💧 <b>Liquidity &amp; Token Radar</b>\n\n"
+            f"📋 <b>Watchlist:</b> {active_tokens} active / {len(tokens)} total ({with_pool} with pools)\n"
+            f"🎯 <b>Default Min Threshold:</b> <b>{fmt_usd(default_min)}</b>\n"
+            f"⛓️ <b>Active Chains:</b> {esc(chains_str)}\n\n"
+            "Select a token or liquidity action:"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("➕ Add Token", callback_data="menu:add"),
+                    InlineKeyboardButton("📋 Watchlist", callback_data="menu:watchlist:0"),
+                ],
+                [
+                    InlineKeyboardButton("📊 Live Liquidity", callback_data="menu:live_all"),
+                    InlineKeyboardButton("🔎 Quick Check", callback_data="menu:quick_check"),
+                ],
+                [InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")],
+            ]
+        )
+        return text, kb
+
+    async def _build_wallets_hub_view(self) -> tuple[str, Any]:
+        """Focused Target Wallet Monitoring sub-menu."""
+        wallets = await self._db.list_watched_wallets()
+        active_wallets = sum(1 for w in wallets if w.is_active)
+        cfg = await self._db.get_bot_config()
+        prio_on = cfg.priority_outgoing_enabled if cfg else self._settings.priority_outgoing_enabled
+        prio_min = cfg.priority_outgoing_min_usd if cfg else self._settings.priority_outgoing_min_usd
+        text = (
+            "🎯 <b>Target Wallets &amp; Contracts</b>\n\n"
+            f"👛 <b>Tracked Wallets:</b> {active_wallets} active / {len(wallets)} total\n"
+            f"🚨 <b>Priority Outgoing:</b> {'🟢 ON' if prio_on else '🔴 OFF'} (≥ {fmt_usd(prio_min)})\n\n"
+            "Manage target wallets or configure thresholds:"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("👛 Add Wallet", callback_data="menu:add_wallet"),
+                    InlineKeyboardButton("📋 Wallet List", callback_data="menu:wallets:0"),
+                ],
+                [
+                    InlineKeyboardButton("🚨 Priority Settings", callback_data="menu:sec_alerts"),
+                    InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home"),
+                ],
+            ]
+        )
+        return text, kb
+
     async def _build_watchlist_view(self, page: int) -> tuple[str, Any]:
         tokens = await self._db.list_watched_tokens()
         if not tokens:
             kb = InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton("➕ Add First Token", callback_data="menu:add")],
-                    [InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")],
+                    [
+                        InlineKeyboardButton("➕ Add First Token", callback_data="menu:add"),
+                        InlineKeyboardButton("⬅️ Tokens Hub", callback_data="menu:sec_tokens"),
+                    ],
+                    [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")],
                 ]
             )
             return (
@@ -1621,7 +1690,7 @@ class TelegramAdminBot:
         chunk = tokens[page * WATCHLIST_PAGE_SIZE : (page + 1) * WATCHLIST_PAGE_SIZE]
 
         lines = [f"📋 <b>Manage Watchlist</b> (Page {page + 1}/{total_pages})", ""]
-        rows: list[list[Any]] = []
+        token_buttons: list[Any] = []
         for tok in chunk:
             icon = "🟢" if tok.is_active else "⏸️"
             pair_tag = "✅ Pool" if tok.pair_address else "👀 Watching PairCreated"
@@ -1629,14 +1698,13 @@ class TelegramAdminBot:
                 f"{icon} <b>{esc(tok.symbol)}</b> [{esc(tok.chain.upper())}] — "
                 f"Min: {fmt_usd(tok.min_usd_threshold)} · {pair_tag}"
             )
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"{icon} {tok.symbol} ({tok.chain.upper()}) · {fmt_usd(tok.min_usd_threshold)}",
-                        callback_data=f"tok:view:{tok.id}:{page}",
-                    )
-                ]
+            token_buttons.append(
+                InlineKeyboardButton(
+                    f"{icon} {tok.symbol} ({tok.chain.upper()})",
+                    callback_data=f"tok:view:{tok.id}:{page}",
+                )
             )
+        rows = self._chunk_buttons(token_buttons, cols=2)
 
         nav: list[Any] = []
         if page > 0:
@@ -1649,9 +1717,10 @@ class TelegramAdminBot:
         rows.append(
             [
                 InlineKeyboardButton("➕ Add Token", callback_data="menu:add"),
-                InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home"),
+                InlineKeyboardButton("⬅️ Tokens Hub", callback_data="menu:sec_tokens"),
             ]
         )
+        rows.append([InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")])
         return "\n".join(lines), InlineKeyboardMarkup(rows)
 
     async def _build_token_detail_view(self, token_id: int, page: int = 0) -> tuple[str, Any]:
@@ -1694,6 +1763,7 @@ class TelegramAdminBot:
                     InlineKeyboardButton("🗑️ Remove Token", callback_data=f"tok:delask:{tok.id}:{page}"),
                     InlineKeyboardButton("⬅️ Watchlist", callback_data=f"menu:watchlist:{page}"),
                 ],
+                [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")],
             ]
         )
         return text, kb
@@ -1707,35 +1777,39 @@ class TelegramAdminBot:
             [
                 [
                     InlineKeyboardButton("🔄 Refresh All", callback_data="menu:live_all"),
-                    InlineKeyboardButton("🔎 Single Token Check", callback_data="menu:quick_check"),
+                    InlineKeyboardButton("🔎 Quick Check", callback_data="menu:quick_check"),
                 ],
-                [InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")],
+                [
+                    InlineKeyboardButton("⬅️ Tokens Hub", callback_data="menu:sec_tokens"),
+                    InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home"),
+                ],
             ]
         )
         return text, kb
 
-    async def _build_settings_view(self) -> tuple[str, Any]:
+    async def _load_effective_bot_config(self) -> BotConfig:
         cfg = await self._db.get_bot_config()
-        if cfg is None:
-            cfg = BotConfig(
-                admin_id=self._settings.admin_id,
-                alert_chat_id=self._settings.alert_chat_id,
-                default_min_usd=self._settings.default_min_usd,
-                priority_outgoing_enabled=self._settings.priority_outgoing_enabled,
-                priority_outgoing_min_usd=self._settings.priority_outgoing_min_usd,
-                public_notifications_enabled=self._settings.public_notifications_enabled,
-            )
+        if cfg is not None:
+            return cfg
+        return BotConfig(
+            admin_id=self._settings.admin_id,
+            alert_chat_id=self._settings.alert_chat_id,
+            default_min_usd=self._settings.default_min_usd,
+            priority_outgoing_enabled=self._settings.priority_outgoing_enabled,
+            priority_outgoing_min_usd=self._settings.priority_outgoing_min_usd,
+            public_notifications_enabled=self._settings.public_notifications_enabled,
+        )
+
+    async def _build_settings_view(self) -> tuple[str, Any]:
+        """Top-level Alerts & Settings hub with quick ON/OFF toggles and focused sub-menus."""
+        cfg = await self._load_effective_bot_config()
         active_users, total_users = await self._db.count_bot_users()
         prio_badge = "🟢 ON" if cfg.priority_outgoing_enabled else "🔴 OFF"
-        prio_btn = "🔕 Disable Priority Outgoing" if cfg.priority_outgoing_enabled else "🚨 Enable Priority Outgoing"
         pub_badge = "🟢 ON" if cfg.public_notifications_enabled else "🔴 OFF"
-        pub_btn = (
-            "🔕 Disable Public Notifications"
-            if cfg.public_notifications_enabled
-            else "📣 Enable Public Notifications"
-        )
+        pub_btn = "📣 Public: ON" if cfg.public_notifications_enabled else "🔕 Public: OFF"
+        prio_btn = "🚨 Priority: ON" if cfg.priority_outgoing_enabled else "🔕 Priority: OFF"
         text = (
-            "⚙️ <b>Bot & Alert Settings</b>\n\n"
+            "⚙️ <b>Bot &amp; Alert Settings</b>\n\n"
             f"👑 <b>Owner ID:</b> <code>{cfg.admin_id}</code>\n"
             f"📢 <b>Primary Alert Chat ID:</b> <code>{cfg.alert_chat_id}</code>\n"
             f"👥 <b>Opted-In User DMs:</b> {active_users} active / {total_users} total\n"
@@ -1748,20 +1822,81 @@ class TelegramAdminBot:
         kb = InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("📢 Update Alert Chat ID", callback_data="set:alert_chat"),
-                    InlineKeyboardButton("💵 Update Default Min USD", callback_data="set:default_min"),
-                ],
-                [
                     InlineKeyboardButton(pub_btn, callback_data="set:pub_toggle"),
+                    InlineKeyboardButton(prio_btn, callback_data="set:prio_toggle"),
                 ],
                 [
-                    InlineKeyboardButton(prio_btn, callback_data="set:prio_toggle"),
-                    InlineKeyboardButton("⚡ Priority Outgoing USD", callback_data="set:prio_min"),
+                    InlineKeyboardButton("📢 Channels & Public", callback_data="menu:sec_public"),
+                    InlineKeyboardButton("🎯 Thresholds & Priority", callback_data="menu:sec_alerts"),
                 ],
                 [
                     InlineKeyboardButton("🧪 Send Test Alert", callback_data="set:test_alert"),
                     InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home"),
                 ],
+            ]
+        )
+        return text, kb
+
+    async def _build_public_settings_view(self) -> tuple[str, Any]:
+        """Focused sub-menu for Primary Alert Channel and Public DM Notification controls."""
+        cfg = await self._load_effective_bot_config()
+        active_users, total_users = await self._db.count_bot_users()
+        pub_badge = "🟢 ON" if cfg.public_notifications_enabled else "🔴 OFF"
+        pub_btn = (
+            "🔕 Turn OFF Public"
+            if cfg.public_notifications_enabled
+            else "📣 Turn ON Public"
+        )
+        text = (
+            "📢 <b>Channels &amp; Public Notifications</b>\n\n"
+            f"📢 <b>Primary Alert Chat ID:</b> <code>{cfg.alert_chat_id}</code>\n"
+            f"📣 <b>Public Notifications:</b> {pub_badge}\n"
+            f"👥 <b>Opted-In Public Users:</b> {active_users} active / {total_users} total\n\n"
+            "• <b>ON:</b> Opted-in public users receive configured alerts.\n"
+            "• <b>OFF:</b> Public users are muted; primary alert chat &amp; admins stay active."
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(pub_btn, callback_data="set:pub_toggle"),
+                    InlineKeyboardButton("📢 Alert Chat ID", callback_data="set:alert_chat"),
+                ],
+                [
+                    InlineKeyboardButton("🧪 Send Test Alert", callback_data="set:test_alert"),
+                    InlineKeyboardButton("⬅️ Settings", callback_data="menu:settings"),
+                ],
+                [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")],
+            ]
+        )
+        return text, kb
+
+    async def _build_alert_thresholds_view(self) -> tuple[str, Any]:
+        """Focused sub-menu for Global USD Thresholds and Priority Outgoing alerts."""
+        cfg = await self._load_effective_bot_config()
+        prio_badge = "🟢 ON" if cfg.priority_outgoing_enabled else "🔴 OFF"
+        prio_btn = (
+            "🔕 Turn OFF Priority"
+            if cfg.priority_outgoing_enabled
+            else "🚨 Turn ON Priority"
+        )
+        text = (
+            "🎯 <b>Thresholds &amp; Priority Outgoing</b>\n\n"
+            f"💵 <b>Global Default Min USD:</b> <b>{fmt_usd(cfg.default_min_usd)}</b>\n"
+            f"🚨 <b>Priority Outgoing Alerts:</b> {prio_badge}\n"
+            f"⚡ <b>Priority Outgoing Min USD:</b> <b>{fmt_usd(cfg.priority_outgoing_min_usd)}</b>\n"
+            f"⏱️ <b>Poll Interval:</b> {self._settings.poll_interval_seconds}s"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("💵 Default Min USD", callback_data="set:default_min"),
+                    InlineKeyboardButton("⚡ Priority Min USD", callback_data="set:prio_min"),
+                ],
+                [
+                    InlineKeyboardButton(prio_btn, callback_data="set:prio_toggle"),
+                    InlineKeyboardButton("⬅️ Settings", callback_data="menu:settings"),
+                ],
+                [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")],
             ]
         )
         return text, kb
@@ -1800,13 +1935,16 @@ class TelegramAdminBot:
         if not wallets:
             kb = InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton("👛 Add First Target Wallet", callback_data="menu:add_wallet")],
-                    [InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")],
+                    [
+                        InlineKeyboardButton("👛 Add First Wallet", callback_data="menu:add_wallet"),
+                        InlineKeyboardButton("⬅️ Wallets Hub", callback_data="menu:sec_wallets"),
+                    ],
+                    [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")],
                 ]
             )
             return (
                 "🎯 <b>Target Wallets / Contracts</b>\n\n"
-                "No target wallets tracked yet. Tap <b>👛 Add First Target Wallet</b> to monitor token inflows & priority outflows.",
+                "No target wallets tracked yet. Tap <b>👛 Add First Wallet</b> to monitor token inflows &amp; priority outflows.",
                 kb,
             )
 
@@ -1815,7 +1953,7 @@ class TelegramAdminBot:
         chunk = wallets[page * WATCHLIST_PAGE_SIZE : (page + 1) * WATCHLIST_PAGE_SIZE]
 
         lines = [f"🎯 <b>Target Wallets / Contracts</b> (Page {page + 1}/{total_pages})", ""]
-        rows: list[list[Any]] = []
+        wallet_buttons: list[Any] = []
         for w in chunk:
             icon = "🟢" if w.is_active else "⏸️"
             title = w.label or short_addr(w.wallet_address)
@@ -1824,14 +1962,13 @@ class TelegramAdminBot:
                 f"{icon} <b>{esc(title)}</b> [{esc(w.chain.upper())}] — "
                 f"In ≥ {fmt_usd(w.min_usd_threshold)} · {prio_icon}"
             )
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"{icon} {title[:20]} ({w.chain.upper()}) · {fmt_usd(w.min_usd_threshold)}",
-                        callback_data=f"wal:view:{w.id}:{page}",
-                    )
-                ]
+            wallet_buttons.append(
+                InlineKeyboardButton(
+                    f"{icon} {title[:16]} ({w.chain.upper()})",
+                    callback_data=f"wal:view:{w.id}:{page}",
+                )
             )
+        rows = self._chunk_buttons(wallet_buttons, cols=2)
 
         nav: list[Any] = []
         if page > 0:
@@ -1844,9 +1981,10 @@ class TelegramAdminBot:
         rows.append(
             [
                 InlineKeyboardButton("👛 Add Wallet", callback_data="menu:add_wallet"),
-                InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home"),
+                InlineKeyboardButton("⬅️ Wallets Hub", callback_data="menu:sec_wallets"),
             ]
         )
+        rows.append([InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")])
         return "\n".join(lines), InlineKeyboardMarkup(rows)
 
     async def _build_wallet_detail_view(self, wallet_id: int, page: int = 0) -> tuple[str, Any]:
@@ -1891,7 +2029,10 @@ class TelegramAdminBot:
                     InlineKeyboardButton("🚨 Priority Outgoing", callback_data=f"wal:prio:{w.id}:{page}"),
                     InlineKeyboardButton("🗑️ Remove", callback_data=f"wal:delask:{w.id}:{page}"),
                 ],
-                [InlineKeyboardButton("⬅️ Target Wallets", callback_data=f"menu:wallets:{page}")],
+                [
+                    InlineKeyboardButton("⬅️ Wallets", callback_data=f"menu:wallets:{page}"),
+                    InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home"),
+                ],
             ]
         )
         return text, kb
@@ -2144,12 +2285,38 @@ class TelegramAdminBot:
             await self._safe_edit(query, text, self._main_menu_keyboard(is_owner=owner))
             return
 
+        if data == "menu:sec_tokens":
+            self._flows.pop(uid, None)
+            text, kb = await self._build_tokens_hub_view()
+            await self._safe_edit(query, text, kb)
+            return
+
+        if data == "menu:sec_wallets":
+            self._flows.pop(uid, None)
+            text, kb = await self._build_wallets_hub_view()
+            await self._safe_edit(query, text, kb)
+            return
+
+        if data == "menu:sec_public":
+            self._flows.pop(uid, None)
+            text, kb = await self._build_public_settings_view()
+            await self._safe_edit(query, text, kb)
+            return
+
+        if data == "menu:sec_alerts":
+            self._flows.pop(uid, None)
+            text, kb = await self._build_alert_thresholds_view()
+            await self._safe_edit(query, text, kb)
+            return
+
         if data == "menu:add":
             self._flows.pop(uid, None)
             await self._safe_edit(
                 query,
                 "➕ <b>Add Token to Watchlist</b>\n\nStep 1/3: Select the blockchain network:",
-                self._chain_selector_keyboard("addchain"),
+                self._chain_selector_keyboard(
+                    "addchain", back_callback="menu:sec_tokens", back_label="⬅️ Tokens Hub"
+                ),
             )
             return
 
@@ -2188,7 +2355,9 @@ class TelegramAdminBot:
             await self._safe_edit(
                 query,
                 "🔎 <b>Quick Single-Token Live Liquidity Check</b>\n\nSelect the chain:",
-                self._chain_selector_keyboard("quickchain"),
+                self._chain_selector_keyboard(
+                    "quickchain", back_callback="menu:sec_tokens", back_label="⬅️ Tokens Hub"
+                ),
             )
             return
 
@@ -2258,7 +2427,9 @@ class TelegramAdminBot:
             await self._safe_edit(
                 query,
                 "👛 <b>Add Target Wallet / Contract</b>\n\nStep 1/4: Select the blockchain network:",
-                self._chain_selector_keyboard("waddchain"),
+                self._chain_selector_keyboard(
+                    "waddchain", back_callback="menu:sec_wallets", back_label="⬅️ Wallets Hub"
+                ),
             )
             return
 

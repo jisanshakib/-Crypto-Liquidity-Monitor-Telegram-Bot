@@ -2962,6 +2962,161 @@ class TestAlertDeliveryResilience(unittest.IsolatedAsyncioTestCase):
             await bot._on_callback(tog_upd, None)  # type: ignore[arg-type]
             self.assertNotIn(1001, bot._flows)
 
+    async def test_structured_inline_keyboard_layout_and_submenu_routing(self) -> None:
+        """Verify compact 2-column hub grid, focused sub-menus, preserved callback_data, and admin gating."""
+        import bot.telegram_admin as tg_mod
+
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=-100555,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=-100555)
+        await db.add_bot_admin(user_id=1002, label="SubAdmin1", added_by=1001)
+        await db.add_bot_admin(user_id=1003, label="SubAdmin2", added_by=1001)
+        for i in range(1, 4):
+            await db.upsert_watched_token(
+                WatchedToken(
+                    id=None,
+                    chain="bsc",
+                    token_address=f"0x{i:040x}",
+                    symbol=f"TOK{i}",
+                    name=f"Token {i}",
+                    decimals=18,
+                    min_usd_threshold=500.0,
+                )
+            )
+            await db.upsert_watched_wallet(
+                WatchedWallet(
+                    id=None,
+                    chain="bsc",
+                    wallet_address=f"0x{(i + 10):040x}",
+                    label=f"Wallet{i}",
+                    target_tokens=["ALL"],
+                    min_usd_threshold=500.0,
+                )
+            )
+
+        pe = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        w3 = Web3LiquidityMonitor(chains=settings.chains, db=db, price_engine=pe, alert_callback=_noop)
+        bot = TelegramAdminBot(
+            settings=settings,
+            db=db,
+            monitor=w3,
+            watchdog=WatchdogSupervisor(db=db),
+            nfxcf_monitor=object(),
+        )
+        await bot.refresh_admin_cache()
+
+        class _Btn:
+            def __init__(self, text: str, callback_data: str = "") -> None:
+                self.text = text
+                self.callback_data = callback_data
+
+        class _Markup:
+            def __init__(self, rows: list[list[Any]]) -> None:
+                self.inline_keyboard = rows
+
+        class _Query:
+            def __init__(self, data: str) -> None:
+                self.data = data
+                self.answered: list[str] = []
+                self.edits: list[tuple[str, Any]] = []
+
+            async def answer(self, text: str = "", **_kw: Any) -> None:
+                self.answered.append(text)
+
+            async def edit_message_text(
+                self, text: str = "", reply_markup: Any = None, **_kw: Any
+            ) -> None:
+                self.edits.append((text, reply_markup))
+
+        def _make_upd(uid: int, q: _Query) -> Any:
+            return type(
+                "_Upd",
+                (),
+                {
+                    "effective_user": type("_U", (), {"id": uid})(),
+                    "effective_message": None,
+                    "callback_query": q,
+                },
+            )()
+
+        with patch.object(tg_mod, "InlineKeyboardButton", _Btn), patch.object(
+            tg_mod, "InlineKeyboardMarkup", _Markup
+        ):
+            # 1. Compact 3-row 2-column Main Menu for Owner (no cluttered 6-row dump)
+            owner_kb = bot._main_menu_keyboard(is_owner=True)
+            self.assertEqual(len(owner_kb.inline_keyboard), 3)
+            self.assertEqual(
+                [[b.callback_data for b in row] for row in owner_kb.inline_keyboard],
+                [
+                    ["menu:sec_tokens", "menu:sec_wallets"],
+                    ["menu:settings", "menu:health"],
+                    ["nfxcf:count", "adm:list"],
+                ],
+            )
+
+            # Sub-Admin sees nFXCF tool tile but NEVER adm:list
+            sub_kb = bot._main_menu_keyboard(is_owner=False)
+            self.assertEqual(
+                [[b.callback_data for b in row] for row in sub_kb.inline_keyboard],
+                [
+                    ["menu:sec_tokens", "menu:sec_wallets"],
+                    ["menu:settings", "menu:health"],
+                    ["nfxcf:count"],
+                ],
+            )
+
+            # Public user keyboard is a crisp single 2-column row
+            pub_kb = bot._public_user_keyboard(is_active=True)
+            self.assertEqual(len(pub_kb.inline_keyboard), 1)
+            self.assertEqual(
+                [b.callback_data for b in pub_kb.inline_keyboard[0]],
+                ["usr:toggle", "usr:status"],
+            )
+
+            # 2. All focused sub-menus route cleanly for admins & preserve every callback_data
+            expected_submenus = {
+                "menu:sec_tokens": {"menu:add", "menu:watchlist:0", "menu:live_all", "menu:quick_check", "menu:home"},
+                "menu:sec_wallets": {"menu:add_wallet", "menu:wallets:0", "menu:sec_alerts", "menu:home"},
+                "menu:settings": {"set:pub_toggle", "set:prio_toggle", "menu:sec_public", "menu:sec_alerts", "set:test_alert", "menu:home"},
+                "menu:sec_public": {"set:pub_toggle", "set:alert_chat", "set:test_alert", "menu:settings", "menu:home"},
+                "menu:sec_alerts": {"set:default_min", "set:prio_min", "set:prio_toggle", "menu:settings", "menu:home"},
+            }
+            for cb_data, expected_cbs in expected_submenus.items():
+                # Non-admin MUST be blocked from every sub-menu
+                q_pub = _Query(cb_data)
+                await bot._on_callback(_make_upd(7777, q_pub), None)  # type: ignore[arg-type]
+                self.assertTrue(any("Admin access required" in a for a in q_pub.answered))
+                self.assertEqual(q_pub.edits, [])
+
+                # Sub-Admin succeeds and gets balanced <=2-column inline rows
+                q_adm = _Query(cb_data)
+                await bot._on_callback(_make_upd(1002, q_adm), None)  # type: ignore[arg-type]
+                self.assertEqual(len(q_adm.edits), 1)
+                _txt, kb = q_adm.edits[0]
+                self.assertTrue(all(len(row) <= 2 for row in kb.inline_keyboard))
+                actual_cbs = {b.callback_data for row in kb.inline_keyboard for b in row}
+                self.assertEqual(actual_cbs, expected_cbs)
+
+            # 3. Watchlist, Target Wallets, and Admin Management pack items in 2-column grids
+            _, wl_kb = await bot._build_watchlist_view(0)
+            self.assertEqual(len(wl_kb.inline_keyboard[0]), 2)  # TOK1 | TOK2 in first row
+            self.assertEqual(len(wl_kb.inline_keyboard[1]), 1)  # TOK3 in second row
+
+            _, wal_kb = await bot._build_wallet_list_view(0)
+            self.assertEqual(len(wal_kb.inline_keyboard[0]), 2)  # Wallet1 | Wallet2
+            self.assertEqual(len(wal_kb.inline_keyboard[1]), 1)  # Wallet3
+
+            _, adm_kb = await bot._build_admin_management_view()
+            self.assertEqual(len(adm_kb.inline_keyboard[0]), 2)  # SubAdmin1 | SubAdmin2
+
 
 if __name__ == "__main__":
     unittest.main()

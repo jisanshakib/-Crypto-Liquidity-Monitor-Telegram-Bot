@@ -1493,9 +1493,11 @@ class TestOptimizationsAccuracyAndIsolation(unittest.IsolatedAsyncioTestCase):
         finally:
             await watchdog.stop_all()
 
-        # Owner received degradation alert and recovery alert (rate-limited, no spam)
-        self.assertTrue(any("Watchdog Worker Alert" in m and "ws_bsc" in m for m in owner_notices))
-        self.assertTrue(any("Watchdog Recovery" in m and "ws_bsc" in m for m in owner_notices))
+        # Watchdog silently recovered stalled worker (attempts >= 2) WITHOUT spamming Owner in Telegram!
+        self.assertGreaterEqual(attempts, 2)
+        self.assertEqual(len(owner_notices), 0)
+        tel = watchdog.get_telemetry()
+        self.assertGreaterEqual(tel["workers"]["ws_bsc"]["restart_count"], 1)
 
         # Verify Priority Alert Queue delivers PRIORITY_CRITICAL ahead of PRIORITY_NORMAL
         price_engine = PriceEngine(chains=settings.chains)
@@ -1624,22 +1626,22 @@ class TestPeriodicHealthCheckSystem(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap2.overall_status, "critical")
         self.assertEqual(len(owner_alerts), 0)  # zero false alarm on single transient check!
 
-        # 3. 2nd consecutive failed check -> triggers concise Owner degradation alert
-        await hm.run_check_once(evaluate_alerts=True)
-        self.assertEqual(len(owner_alerts), 1)
-        self.assertIn("chain:bsc", owner_alerts[0])
+        # 3. 2nd consecutive failed check -> sustained degradation tracked silently (muted in Telegram!)
+        snap3 = await hm.run_check_once(evaluate_alerts=True)
+        self.assertEqual(snap3.overall_status, "critical")
+        self.assertIn("chain:bsc", hm._alerted_components)
+        self.assertEqual(len(owner_alerts), 0)
 
-        # 4. 3rd check still down within cooldown -> no duplicate spam
+        # 4. 3rd check still down -> still muted in Telegram
         await hm.run_check_once(evaluate_alerts=True)
-        self.assertEqual(len(owner_alerts), 1)
+        self.assertEqual(len(owner_alerts), 0)
 
-        # 5. bsc recovers -> sends clean recovery notification!
+        # 5. bsc recovers -> internal state clears cleanly and still muted in Telegram!
         rpc_state["bsc"] = [{"url": "https://bsc1", "healthy": True, "ema_latency_ms": 55.0}]
         snap_rec = await hm.run_check_once(evaluate_alerts=True)
         self.assertEqual(snap_rec.overall_status, "healthy")
-        self.assertEqual(len(owner_alerts), 2)
-        self.assertIn("Health Restored", owner_alerts[1])
-        self.assertIn("chain:bsc", owner_alerts[1])
+        self.assertNotIn("chain:bsc", hm._alerted_components)
+        self.assertEqual(len(owner_alerts), 0)
 
         # Verify Telegram HTML summary & HTTP /health cached JSON payload
         html_view = format_system_health_html(snap_rec)
@@ -1766,6 +1768,632 @@ class TestPeriodicHealthCheckSystem(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap.overall_status, "critical")
         # Chain probe still succeeded cleanly in isolation
         self.assertEqual(snap.chains["bsc"].rpc_healthy, 1)
+
+    async def test_internal_system_alerts_muted_by_default_while_recovery_runs_silently(self) -> None:
+        """Confirm Watchdog, PeriodicHealthMonitor, and send_owner_alert stay silent in Telegram by default."""
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=1001,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        self.assertFalse(settings.enable_internal_system_alerts)
+
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=1001)
+        watchdog = WatchdogSupervisor(
+            db=db,
+            check_interval_seconds=0.05,
+            default_heartbeat_timeout_seconds=0.1,
+            base_backoff_seconds=0.04,
+            max_backoff_seconds=0.08,
+        )
+        price_engine = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=settings.chains, db=db, price_engine=price_engine, alert_callback=_noop
+        )
+        bot = TelegramAdminBot(settings=settings, db=db, monitor=monitor, watchdog=watchdog)
+
+        sent_messages: list[tuple[int, str]] = []
+
+        class _FakeBot:
+            async def send_message(self, *, chat_id: int, text: str, **_kw: Any) -> None:
+                sent_messages.append((chat_id, text))
+
+        class _FakeApp:
+            bot = _FakeBot()
+
+        bot._app = _FakeApp()
+
+        # 1. Direct call to send_owner_alert must NOT deliver anything to ADMIN_ID
+        delivered = await bot.send_owner_alert("⚠️ Watchdog Worker Alert")
+        self.assertFalse(delivered)
+        self.assertEqual(len(sent_messages), 0)
+
+        # 2. Wire callback anyway -> Watchdog still auto-recovers crashing worker silently with 0 Telegram messages
+        watchdog.set_owner_alert_callback(bot.send_owner_alert)
+        runs = 0
+
+        async def _crash_twice_then_recover(hb: Any) -> None:
+            nonlocal runs
+            runs += 1
+            if runs <= 2:
+                raise RuntimeError("transient worker error")
+            while True:
+                hb("running", None)
+                await asyncio.sleep(0.03)
+
+        watchdog.register_worker("poller_bsc", _crash_twice_then_recover, heartbeat_timeout_seconds=0.2)
+        await watchdog.start()
+        try:
+            await asyncio.sleep(0.45)
+        finally:
+            await watchdog.stop_all()
+
+        self.assertGreaterEqual(runs, 3)
+        self.assertGreaterEqual(watchdog.get_telemetry()["workers"]["poller_bsc"]["restart_count"], 2)
+        self.assertEqual(len(sent_messages), 0)
+
+        # 3. PeriodicHealthMonitor detects sustained DB/RPC outage & recovery silently with 0 Telegram messages
+        db_ok = False
+
+        async def _flaky_ping() -> bool:
+            return db_ok
+
+        db.ping = _flaky_ping  # type: ignore[method-assign]
+        hm = PeriodicHealthMonitor(
+            chains={"bsc": settings.chains["bsc"]},
+            db=db,
+            watchdog=WatchdogSupervisor(db=db),
+            rpc_health_fn=lambda: {"bsc": [{"url": "https://bsc1", "healthy": False}]},
+            owner_alert_callback=bot.send_owner_alert,
+            consecutive_failure_threshold=2,
+        )
+        await hm.run_check_once(evaluate_alerts=True)
+        snap_down = await hm.run_check_once(evaluate_alerts=True)
+        self.assertEqual(snap_down.overall_status, "critical")
+        self.assertIn("database", hm._alerted_components)
+
+        db_ok = True
+        hm._rpc_health_fn = lambda: {"bsc": [{"url": "https://bsc1", "healthy": True, "ema_latency_ms": 30.0}]}
+        snap_ok = await hm.run_check_once(evaluate_alerts=True)
+        self.assertEqual(snap_ok.overall_status, "healthy")
+        self.assertEqual(len(sent_messages), 0)
+
+
+class TestStrictTargetTokenAndWindowAccuracy(unittest.IsolatedAsyncioTestCase):
+    async def test_strict_target_token_filtering_incoming_outgoing_and_native(self) -> None:
+        chains = build_default_chains()
+        bsc = chains["bsc"]
+        db = InMemoryDatabase(admin_id=100, alert_chat_id=100)
+        await db.update_bot_config(priority_outgoing_enabled=True, priority_outgoing_min_usd=500.0)
+
+        wallet_alerts: list[WalletAlert] = []
+
+        async def _capture_wallet_alert(a: WalletAlert) -> bool:
+            wallet_alerts.append(a)
+            return True
+
+        async def _noop_liq(_a: LiquidityAlert) -> bool:
+            return True
+
+        async def _mock_chainlink(_c: str, _f: str) -> Decimal:
+            return Decimal("600")
+
+        price_engine = PriceEngine(chains=chains, onchain_oracle_fn=_mock_chainlink)
+
+        async def _none(*_a: Any, **_k: Any) -> None:
+            return None
+
+        price_engine._fetch_defillama_price = _none  # type: ignore[method-assign]
+        price_engine._fetch_coingecko_price = _none  # type: ignore[method-assign]
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains,
+            db=db,
+            price_engine=price_engine,
+            alert_callback=_noop_liq,
+            wallet_alert_callback=_capture_wallet_alert,
+        )
+
+        # Mock Chainlink eth_call for BNB=$600
+        async def _mock_eth_call(_c: str, _to: str, calldata: str) -> str:
+            if calldata == "0x313ce567":
+                return "0x" + _encode_uint256(8)
+            if calldata == "0xfeaf968c":
+                return (
+                    "0x"
+                    + _encode_uint256(1)
+                    + _encode_uint256(600 * 10**8)
+                    + _encode_uint256(1)
+                    + _encode_uint256(2)
+                    + _encode_uint256(1)
+                )
+            return "0x"
+
+        monitor._eth_call = _mock_eth_call  # type: ignore[method-assign]
+
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+
+        async def _mock_blk_ts(_c: str, _blk: int) -> int:
+            return now_ts
+
+        monitor.get_block_timestamp = _mock_blk_ts  # type: ignore[method-assign]
+
+        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
+        usdc_bsc = "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d"
+        counterparty = "0x9999999999999999999999999999999999999999"
+
+        w_usdt_addr = "0x1111111111111111111111111111111111111111"
+        w_usdt_sym = "0x2222222222222222222222222222222222222222"
+        w_native = "0x3333333333333333333333333333333333333333"
+        w_empty = "0x4444444444444444444444444444444444444444"
+
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                chain="bsc",
+                wallet_address=w_usdt_addr,
+                label="USDT-Only-Addr",
+                target_tokens=[usdt_bsc],  # mixed-case contract address
+                min_usd_threshold=1000.0,
+                priority_outgoing_enabled=True,
+                is_active=True,
+                last_checked_block=100,
+            )
+        )
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                chain="bsc",
+                wallet_address=w_usdt_sym,
+                label="USDT-Only-Symbol",
+                target_tokens=["USDT"],  # symbol form
+                min_usd_threshold=1000.0,
+                priority_outgoing_enabled=True,
+                is_active=True,
+                last_checked_block=100,
+            )
+        )
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                chain="bsc",
+                wallet_address=w_native,
+                label="Native-Only",
+                target_tokens=["NATIVE"],
+                min_usd_threshold=1000.0,
+                priority_outgoing_enabled=True,
+                is_active=True,
+                last_checked_block=100,
+            )
+        )
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                chain="bsc",
+                wallet_address=w_empty,
+                label="Empty-Targets",
+                target_tokens=[],  # must NOT silently default to ALL
+                min_usd_threshold=100.0,
+                priority_outgoing_enabled=True,
+                is_active=True,
+                last_checked_block=100,
+            )
+        )
+        wallets = await db.list_watched_wallets(chain="bsc", active_only=True)
+
+        # 1. Send huge $5,000 USDC IN and $5,000 USDC OUT for EVERY wallet -> MUST BE COMPLETELY IGNORED
+        for idx, w_addr in enumerate([w_usdt_addr, w_usdt_sym, w_native, w_empty]):
+            usdc_in = {
+                "address": usdc_bsc,
+                "topics": [
+                    TOPIC_TRANSFER,
+                    encode_topic_address(counterparty),
+                    encode_topic_address(w_addr),
+                ],
+                "data": "0x" + _encode_uint256(5000 * 10**18),
+                "transactionHash": f"0x{'a' * 62}{idx:02x}",
+                "logIndex": "0x0",
+                "blockNumber": "0x100",
+            }
+            usdc_out = {
+                "address": usdc_bsc,
+                "topics": [
+                    TOPIC_TRANSFER,
+                    encode_topic_address(w_addr),
+                    encode_topic_address(counterparty),
+                ],
+                "data": "0x" + _encode_uint256(5000 * 10**18),
+                "transactionHash": f"0x{'b' * 62}{idx:02x}",
+                "logIndex": "0x1",
+                "blockNumber": "0x101",
+            }
+            await monitor._handle_wallet_transfer_log(bsc, usdc_in, wallets)
+            await monitor._handle_wallet_transfer_log(bsc, usdc_out, wallets)
+
+        self.assertEqual(len(wallet_alerts), 0)
+        for w_addr in [w_usdt_addr, w_usdt_sym, w_native, w_empty]:
+            evs = await db.list_wallet_events_since("bsc", w_addr, 24)
+            self.assertEqual(len(evs), 0)
+
+        # 2. Native BNB delta (+5 BNB = $3,000 IN, -5 BNB = $3,000 OUT) -> ONLY w_native triggers!
+        bal_seq = {
+            w_usdt_addr.lower(): [10 * 10**18, 15 * 10**18, 10 * 10**18],
+            w_usdt_sym.lower(): [10 * 10**18, 15 * 10**18, 10 * 10**18],
+            w_native.lower(): [10 * 10**18, 15 * 10**18, 10 * 10**18],
+            w_empty.lower(): [10 * 10**18, 15 * 10**18, 10 * 10**18],
+        }
+
+        async def _mock_balance(_c: str, addr: str) -> int:
+            return bal_seq[addr.lower()].pop(0)
+
+        monitor.get_native_balance = _mock_balance  # type: ignore[method-assign]
+        await monitor._check_wallet_native_balances(bsc, wallets, 300)  # baseline
+        await monitor._check_wallet_native_balances(bsc, wallets, 301)  # +5 BNB ($3,000 IN)
+        await monitor._check_wallet_native_balances(bsc, wallets, 302)  # -5 BNB ($3,000 OUT)
+
+        self.assertEqual(len(wallet_alerts), 2)
+        self.assertTrue(all(a.wallet_address.lower() == w_native.lower() for a in wallet_alerts))
+        self.assertEqual([a.direction for a in wallet_alerts], ["IN", "OUT"])
+        self.assertTrue(wallet_alerts[1].is_priority_outgoing)
+
+        # 3. Send $1,500 USDT IN & $800 USDT OUT to all 4 wallets -> ONLY w_usdt_addr & w_usdt_sym trigger!
+        for idx, w_addr in enumerate([w_usdt_addr, w_usdt_sym, w_native, w_empty]):
+            usdt_in = {
+                "address": usdt_bsc,
+                "topics": [
+                    TOPIC_TRANSFER,
+                    encode_topic_address(counterparty),
+                    encode_topic_address(w_addr),
+                ],
+                "data": "0x" + _encode_uint256(1500 * 10**18),
+                "transactionHash": f"0x{'c' * 62}{idx:02x}",
+                "logIndex": "0x0",
+                "blockNumber": "0x150",
+            }
+            usdt_out = {
+                "address": usdt_bsc,
+                "topics": [
+                    TOPIC_TRANSFER,
+                    encode_topic_address(w_addr),
+                    encode_topic_address(counterparty),
+                ],
+                "data": "0x" + _encode_uint256(800 * 10**18),
+                "transactionHash": f"0x{'d' * 62}{idx:02x}",
+                "logIndex": "0x1",
+                "blockNumber": "0x151",
+            }
+            await monitor._handle_wallet_transfer_log(bsc, usdt_in, wallets)
+            await monitor._handle_wallet_transfer_log(bsc, usdt_out, wallets)
+
+        # Total alerts = 2 (native) + 2 (w_usdt_addr) + 2 (w_usdt_sym) = 6
+        self.assertEqual(len(wallet_alerts), 6)
+        usdt_alerts = [a for a in wallet_alerts if a.token_symbol == "USDT"]
+        self.assertEqual(len(usdt_alerts), 4)
+        self.assertEqual(
+            {a.wallet_address.lower() for a in usdt_alerts},
+            {w_usdt_addr.lower(), w_usdt_sym.lower()},
+        )
+        self.assertEqual(sum(1 for a in usdt_alerts if a.direction == "IN"), 2)
+        self.assertEqual(sum(1 for a in usdt_alerts if a.is_priority_outgoing), 2)
+
+        # Replay duplicate USDT IN -> deduplicated (still 6 alerts)
+        dup_log = {
+            "address": usdt_bsc,
+            "topics": [
+                TOPIC_TRANSFER,
+                encode_topic_address(counterparty),
+                encode_topic_address(w_usdt_addr),
+            ],
+            "data": "0x" + _encode_uint256(1500 * 10**18),
+            "transactionHash": f"0x{'c' * 62}00",
+            "logIndex": "0x0",
+            "blockNumber": "0x150",
+        }
+        await monitor._handle_wallet_transfer_log(bsc, dup_log, wallets)
+        self.assertEqual(len(wallet_alerts), 6)
+
+    async def test_block_timestamp_persisted_with_cache_and_fallback(self) -> None:
+        chains = build_default_chains()
+        bsc = chains["bsc"]
+        db = InMemoryDatabase()
+        price_engine = PriceEngine(chains=chains)
+
+        async def _noop(_a: Any) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains,
+            db=db,
+            price_engine=price_engine,
+            alert_callback=_noop,
+            wallet_alert_callback=_noop,
+        )
+
+        # Mock underlying RPC pool eth_getBlockByNumber to verify _block_ts_cache prevents duplicate calls
+        historical_ts = int((datetime.now(timezone.utc) - timedelta(hours=30)).timestamp())
+        rpc_calls = 0
+
+        async def _fake_rpc_call(method: str, params: list[Any]) -> Any:
+            nonlocal rpc_calls
+            if method == "eth_getBlockByNumber":
+                rpc_calls += 1
+                if params[0] == hex(50000):
+                    return {"timestamp": hex(historical_ts)}
+                raise RPCError("temporary rpc failure")
+            return None
+
+        monitor._rpc_pools["bsc"].rpc_call = _fake_rpc_call  # type: ignore[method-assign]
+
+        wallet_addr = "0x5555555555555555555555555555555555555555"
+        counterparty = "0x6666666666666666666666666666666666666666"
+        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
+        w = WatchedWallet(
+            id=1,
+            chain="bsc",
+            wallet_address=wallet_addr,
+            target_tokens=[usdt_bsc],
+            min_usd_threshold=100.0,
+            is_active=True,
+        )
+
+        # Two logs in the SAME block 50000 -> only ONE eth_getBlockByNumber call (second hits cache!)
+        for idx in (0, 1):
+            log = {
+                "address": usdt_bsc,
+                "topics": [
+                    TOPIC_TRANSFER,
+                    encode_topic_address(counterparty),
+                    encode_topic_address(wallet_addr),
+                ],
+                "data": "0x" + _encode_uint256(250 * 10**18),
+                "transactionHash": f"0x{'e' * 63}{idx}",
+                "logIndex": hex(idx),
+                "blockNumber": hex(50000),
+            }
+            await monitor._handle_wallet_transfer_log(bsc, log, [w])
+
+        self.assertEqual(rpc_calls, 1)
+        # Because historical_ts is 30h ago: 24h DB window has 0 events, 48h DB window has 2 events!
+        evs_24 = await db.list_wallet_events_since("bsc", wallet_addr, 24)
+        evs_48 = await db.list_wallet_events_since("bsc", wallet_addr, 48)
+        self.assertEqual(len(evs_24), 0)
+        self.assertEqual(len(evs_48), 2)
+        expected_iso = datetime.fromtimestamp(historical_ts, tz=timezone.utc).isoformat()
+        self.assertEqual(evs_48[0].block_timestamp, expected_iso)
+
+        # Failing block lookup gracefully falls back to current UTC (so it lands inside 24h window)
+        fallback_log = {
+            "address": usdt_bsc,
+            "topics": [
+                TOPIC_TRANSFER,
+                encode_topic_address(counterparty),
+                encode_topic_address(wallet_addr),
+            ],
+            "data": "0x" + _encode_uint256(300 * 10**18),
+            "transactionHash": "0x" + "f" * 64,
+            "logIndex": "0x0",
+            "blockNumber": hex(50001),
+        }
+        await monitor._handle_wallet_transfer_log(bsc, fallback_log, [w])
+        evs_24_after = await db.list_wallet_events_since("bsc", wallet_addr, 24)
+        self.assertEqual(len(evs_24_after), 1)
+
+    async def test_window_24h_48h_72h_distinct_counts_and_true_bsc_block_spans(self) -> None:
+        """Verify 24h / 48h / 72h produce strictly distinct counts & full BSC block spans (no 6k clamp)."""
+        chains = build_default_chains()
+        db = InMemoryDatabase()
+        price_engine = PriceEngine(chains=chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains, db=db, price_engine=price_engine, alert_callback=_noop
+        )
+
+        wallet_addr = "0x7777777777777777777777777777777777777777"
+        other_addr = "0x8888888888888888888888888888888888888888"
+        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
+        usdc_bsc = "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d"
+
+        now_dt = datetime.now(timezone.utc)
+        now_ts = int(now_dt.timestamp())
+        head_block = 45_000_000  # Realistic BSC head block (~3s/block -> 1,200 blocks/hour)
+
+        def _blk_at_hours_ago(h: float) -> int:
+            return head_block - int(h * 1200)
+
+        def _iso_at_hours_ago(h: float) -> str:
+            return (now_dt - timedelta(hours=h)).isoformat()
+
+        # Seed DB with:
+        # - 6h ago (0-24h): 1 USDT IN ($500) + 1 non-target USDC OUT ($900, must be excluded!)
+        # - 36h ago (24-48h): 1 USDT IN ($400)
+        # - 60h ago (48-72h): 1 USDT IN ($300)
+        # - 80h ago (>72h): 1 USDT IN ($1000, must be excluded from all windows!)
+        db_seed = [
+            WalletEvent(
+                event_key="db_6h_usdt_in",
+                tx_hash="0x" + "1" * 64,
+                log_index=0,
+                chain="bsc",
+                wallet_address=wallet_addr,
+                direction="IN",
+                token_symbol="USDT",
+                token_address=usdt_bsc,
+                amount=500.0,
+                amount_usd=500.0,
+                block_number=_blk_at_hours_ago(6),
+                block_timestamp=_iso_at_hours_ago(6),
+            ),
+            WalletEvent(
+                event_key="db_6h_usdc_out_ignored",
+                tx_hash="0x" + "2" * 64,
+                log_index=0,
+                chain="bsc",
+                wallet_address=wallet_addr,
+                direction="OUT",
+                token_symbol="USDC",
+                token_address=usdc_bsc,
+                amount=900.0,
+                amount_usd=900.0,
+                block_number=_blk_at_hours_ago(6),
+                block_timestamp=_iso_at_hours_ago(6),
+            ),
+            WalletEvent(
+                event_key="db_36h_usdt_in",
+                tx_hash="0x" + "3" * 64,
+                log_index=0,
+                chain="bsc",
+                wallet_address=wallet_addr,
+                direction="IN",
+                token_symbol="USDT",
+                token_address=usdt_bsc,
+                amount=400.0,
+                amount_usd=400.0,
+                block_number=_blk_at_hours_ago(36),
+                block_timestamp=_iso_at_hours_ago(36),
+            ),
+            WalletEvent(
+                event_key="db_60h_usdt_in",
+                tx_hash="0x" + "4" * 64,
+                log_index=0,
+                chain="bsc",
+                wallet_address=wallet_addr,
+                direction="IN",
+                token_symbol="USDT",
+                token_address=usdt_bsc,
+                amount=300.0,
+                amount_usd=300.0,
+                block_number=_blk_at_hours_ago(60),
+                block_timestamp=_iso_at_hours_ago(60),
+            ),
+            WalletEvent(
+                event_key="db_80h_usdt_in_expired",
+                tx_hash="0x" + "5" * 64,
+                log_index=0,
+                chain="bsc",
+                wallet_address=wallet_addr,
+                direction="IN",
+                token_symbol="USDT",
+                token_address=usdt_bsc,
+                amount=1000.0,
+                amount_usd=1000.0,
+                block_number=_blk_at_hours_ago(80),
+                block_timestamp=_iso_at_hours_ago(80),
+            ),
+        ]
+        for ev in db_seed:
+            await db.claim_wallet_event_if_new(ev)
+
+        # Verify DB-level get_wallet_window_counts honors BOTH cutoff_utc AND target-token filter
+        db_c24 = await db.get_wallet_window_counts(
+            "bsc", wallet_addr, 24, allowed_token_addresses=[usdt_bsc], include_native=False
+        )
+        db_c48 = await db.get_wallet_window_counts(
+            "bsc", wallet_addr, 48, allowed_token_addresses=[usdt_bsc], include_native=False
+        )
+        db_c72 = await db.get_wallet_window_counts(
+            "bsc", wallet_addr, 72, allowed_token_addresses=[usdt_bsc], include_native=False
+        )
+        self.assertEqual(
+            (db_c24["total_count"], db_c48["total_count"], db_c72["total_count"]),
+            (1, 2, 3),
+        )
+        self.assertEqual(db_c24["outgoing_count"], 0)  # $900 USDC OUT excluded!
+
+        # On-chain supplemental logs spread across 0-24h, 24-48h, 48-72h, and >72h:
+        # - 12h ago (0-24h): 1 USDT OUT ($250 -> >$100)
+        # - 36h ago (24-48h): 1 USDT OUT ($150 -> >$100)
+        # - 60h ago (48-72h): 1 USDT IN ($200), 1 USDT OUT ($50 -> NOT >$100), 1 USDT OUT ($500 -> >$100)
+        # - 76h ago (>72h): 1 USDT OUT ($999 -> must be excluded!)
+        all_onchain_logs = [
+            ("OUT", _blk_at_hours_ago(12), 250, "0x" + "a1" * 32, 0),
+            ("OUT", _blk_at_hours_ago(36), 150, "0x" + "a2" * 32, 0),
+            ("IN", _blk_at_hours_ago(60), 200, "0x" + "a3" * 32, 0),
+            ("OUT", _blk_at_hours_ago(60), 50, "0x" + "a4" * 32, 0),
+            ("OUT", _blk_at_hours_ago(60), 500, "0x" + "a5" * 32, 0),
+            ("OUT", _blk_at_hours_ago(76), 999, "0x" + "a6" * 32, 0),
+        ]
+
+        async def _mock_est(_c: str, target_ts: int) -> tuple[int, int, int, int]:
+            sec_back = max(0, now_ts - target_ts)
+            blk_back = int(sec_back / 3.0)
+            return head_block - blk_back, target_ts, head_block, now_ts
+
+        queried_spans: list[tuple[int, int]] = []
+
+        async def _mock_logs(
+            _chain: Any,
+            from_blk: int,
+            to_blk: int,
+            addrs: list[str],
+            topics: list[Any],
+            **_kwargs: Any,
+        ) -> list[dict[str, Any]]:
+            # Verify ONLY target USDT address was queried
+            self.assertEqual([a.lower() for a in addrs], [usdt_bsc.lower()])
+            queried_spans.append((from_blk, to_blk))
+            want_dir = "IN" if topics[1] is None else "OUT"
+            out: list[dict[str, Any]] = []
+            for d, blk, amt_usd, txh, lidx in all_onchain_logs:
+                if d == want_dir and from_blk <= blk <= to_blk:
+                    t1 = encode_topic_address(other_addr if d == "IN" else wallet_addr)
+                    t2 = encode_topic_address(wallet_addr if d == "IN" else other_addr)
+                    out.append(
+                        {
+                            "address": usdt_bsc,
+                            "topics": [TOPIC_TRANSFER, t1, t2],
+                            "data": "0x" + _encode_uint256(amt_usd * 10**18),
+                            "transactionHash": txh,
+                            "logIndex": hex(lidx),
+                            "blockNumber": hex(blk),
+                        }
+                    )
+            return out
+
+        monitor.estimate_block_for_timestamp = _mock_est  # type: ignore[method-assign]
+        monitor._get_logs_adaptive = _mock_logs  # type: ignore[method-assign]
+
+        r24 = await monitor.fetch_wallet_window_report(
+            "bsc", wallet_addr, hours=24, target_tokens=[usdt_bsc]
+        )
+        r48 = await monitor.fetch_wallet_window_report(
+            "bsc", wallet_addr, hours=48, target_tokens=[usdt_bsc]
+        )
+        r72 = await monitor.fetch_wallet_window_report(
+            "bsc", wallet_addr, hours=72, target_tokens=[usdt_bsc]
+        )
+
+        # Strictly distinct block ranges spanning full 24h (~28.8k), 48h (~57.6k), 72h (~86.4k) blocks!
+        self.assertGreater(r24.from_block, r48.from_block)
+        self.assertGreater(r48.from_block, r72.from_block)
+        self.assertGreaterEqual(r72.to_block - r72.from_block, 85_000)
+
+        # Strictly distinct, exact counts across 24h / 48h / 72h:
+        # 24h: DB(1 IN) + onchain(1 OUT $250) -> total=2, in=1, out=1, >$100=1
+        self.assertEqual(
+            (r24.total_count, r24.incoming_count, r24.outgoing_count, r24.special_outgoing_gt_100_count),
+            (2, 1, 1, 1),
+        )
+        # 48h: +DB(1 IN) +onchain(1 OUT $150) -> total=4, in=2, out=2, >$100=2
+        self.assertEqual(
+            (r48.total_count, r48.incoming_count, r48.outgoing_count, r48.special_outgoing_gt_100_count),
+            (4, 2, 2, 2),
+        )
+        # 72h: +DB(1 IN) +onchain(1 IN, 1 OUT $50, 1 OUT $500) -> total=8, in=4, out=4, >$100=3
+        self.assertEqual(
+            (r72.total_count, r72.incoming_count, r72.outgoing_count, r72.special_outgoing_gt_100_count),
+            (8, 4, 4, 3),
+        )
+
+        # Verify Target Filter label renders cleanly in HTML report
+        html_72 = format_wallet_window_report_html(r72, target_tokens_label="USDT")
+        self.assertIn("Last 72 Hours", html_72)
+        self.assertIn("Target Filter:</b> USDT", html_72)
+        self.assertIn("Total Transactions:</b> <b>8</b>", html_72)
+        self.assertIn("Special Outgoing (&gt;$100 USD):</b> <b>3</b>", html_72)
 
 
 if __name__ == "__main__":

@@ -1039,10 +1039,32 @@ class PostgresDatabase:
         )
 
     async def list_wallet_events_since(
-        self, chain: str, wallet_address: str, hours: int
+        self,
+        chain: str,
+        wallet_address: str,
+        hours: int,
+        *,
+        allowed_token_addresses: Optional[list[str]] = None,
+        include_native: bool = True,
     ) -> list[WalletEvent]:
+        """Fetch deduplicated wallet events since `now - hours`, optionally filtered by target tokens."""
         cutoff = utc_now() - timedelta(hours=max(1, int(hours)))
-        sql = """
+        args: list[Any] = [chain.lower(), wallet_address, cutoff]
+        token_clause = ""
+        if allowed_token_addresses is not None:
+            norm_addrs = [a.strip().lower() for a in allowed_token_addresses if a and a.strip()]
+            if norm_addrs and include_native:
+                args.append(norm_addrs)
+                token_clause = f"AND (token_address IS NULL OR LOWER(token_address) = ANY(${len(args)}::text[]))"
+            elif norm_addrs:
+                args.append(norm_addrs)
+                token_clause = f"AND token_address IS NOT NULL AND LOWER(token_address) = ANY(${len(args)}::text[])"
+            elif include_native:
+                token_clause = "AND token_address IS NULL"
+            else:
+                return []
+
+        sql = f"""
             SELECT id, event_key, tx_hash, log_index, chain, wallet_address,
                    direction, counterparty, token_symbol, token_address,
                    amount, amount_usd, block_number, block_timestamp,
@@ -1051,12 +1073,13 @@ class PostgresDatabase:
             WHERE chain = $1
               AND LOWER(wallet_address) = LOWER($2)
               AND block_timestamp >= $3
+              {token_clause}
             ORDER BY block_timestamp DESC, id DESC
-            LIMIT 500
+            LIMIT 10000
         """
         rows = await self._run_with_retry(
             "list_wallet_events_since",
-            lambda c: c.fetch(sql, chain.lower(), wallet_address, cutoff),
+            lambda c: c.fetch(sql, *args),
         )
         return [_record_to_wallet_event(r) for r in (rows or [])]
 
@@ -1067,10 +1090,37 @@ class PostgresDatabase:
         hours: int,
         *,
         special_outgoing_min_usd: float = 100.0,
+        allowed_token_addresses: Optional[list[str]] = None,
+        include_native: bool = True,
     ) -> dict[str, int]:
-        """Single indexed SQL aggregation returning exact 24h/48h/72h counts in milliseconds."""
+        """Single indexed SQL aggregation returning exact 24h/48h/72h counts with optional token filter."""
         cutoff = utc_now() - timedelta(hours=max(1, int(hours)))
-        sql = """
+        args: list[Any] = [
+            chain.lower(),
+            wallet_address,
+            cutoff,
+            float(special_outgoing_min_usd),
+        ]
+        token_clause = ""
+        if allowed_token_addresses is not None:
+            norm_addrs = [a.strip().lower() for a in allowed_token_addresses if a and a.strip()]
+            if norm_addrs and include_native:
+                args.append(norm_addrs)
+                token_clause = f"AND (token_address IS NULL OR LOWER(token_address) = ANY(${len(args)}::text[]))"
+            elif norm_addrs:
+                args.append(norm_addrs)
+                token_clause = f"AND token_address IS NOT NULL AND LOWER(token_address) = ANY(${len(args)}::text[])"
+            elif include_native:
+                token_clause = "AND token_address IS NULL"
+            else:
+                return {
+                    "total_count": 0,
+                    "incoming_count": 0,
+                    "outgoing_count": 0,
+                    "special_outgoing_gt_100_count": 0,
+                }
+
+        sql = f"""
             SELECT
                 COUNT(*) AS total_count,
                 COUNT(*) FILTER (WHERE direction = 'IN') AS incoming_count,
@@ -1082,16 +1132,11 @@ class PostgresDatabase:
             WHERE chain = $1
               AND LOWER(wallet_address) = LOWER($2)
               AND block_timestamp >= $3
+              {token_clause}
         """
         row = await self._run_with_retry(
             "get_wallet_window_counts",
-            lambda c: c.fetchrow(
-                sql,
-                chain.lower(),
-                wallet_address,
-                cutoff,
-                float(special_outgoing_min_usd),
-            ),
+            lambda c: c.fetchrow(sql, *args),
         )
         if row is None:
             return {
@@ -1520,9 +1565,20 @@ class InMemoryDatabase:
             self._wallet_events[event_key].alert_sent = bool(alert_sent)
 
     async def list_wallet_events_since(
-        self, chain: str, wallet_address: str, hours: int
+        self,
+        chain: str,
+        wallet_address: str,
+        hours: int,
+        *,
+        allowed_token_addresses: Optional[list[str]] = None,
+        include_native: bool = True,
     ) -> list[WalletEvent]:
         cutoff = utc_now() - timedelta(hours=max(1, int(hours)))
+        allowed_set = (
+            {a.strip().lower() for a in allowed_token_addresses if a and a.strip()}
+            if allowed_token_addresses is not None
+            else None
+        )
         matched: list[WalletEvent] = []
         for ev in self._wallet_events.values():
             if (
@@ -1530,6 +1586,12 @@ class InMemoryDatabase:
                 and ev.wallet_address.lower() == wallet_address.lower()
                 and _parse_iso_datetime(ev.block_timestamp) >= cutoff
             ):
+                if allowed_set is not None:
+                    if ev.token_address is None:
+                        if not include_native:
+                            continue
+                    elif ev.token_address.strip().lower() not in allowed_set:
+                        continue
                 matched.append(ev)
         matched.sort(key=lambda e: e.block_timestamp, reverse=True)
         return matched
@@ -1541,8 +1603,16 @@ class InMemoryDatabase:
         hours: int,
         *,
         special_outgoing_min_usd: float = 100.0,
+        allowed_token_addresses: Optional[list[str]] = None,
+        include_native: bool = True,
     ) -> dict[str, int]:
-        events = await self.list_wallet_events_since(chain, wallet_address, hours)
+        events = await self.list_wallet_events_since(
+            chain,
+            wallet_address,
+            hours,
+            allowed_token_addresses=allowed_token_addresses,
+            include_native=include_native,
+        )
         inc = sum(1 for e in events if e.direction.upper() == "IN")
         out = sum(1 for e in events if e.direction.upper() == "OUT")
         special = sum(

@@ -60,6 +60,7 @@ class WatchdogSupervisor:
         base_backoff_seconds: float = 2.0,
         max_backoff_seconds: float = 120.0,
         owner_alert_callback: Optional[OwnerAlertCallback] = None,
+        enable_owner_alerts: bool = False,
         degraded_alert_threshold_seconds: float = 120.0,
         owner_alert_cooldown_seconds: float = 600.0,
     ) -> None:
@@ -70,6 +71,7 @@ class WatchdogSupervisor:
         self._base_backoff = base_backoff_seconds
         self._max_backoff = max_backoff_seconds
         self._owner_alert_callback = owner_alert_callback
+        self._enable_owner_alerts = bool(enable_owner_alerts)
         self._degraded_alert_threshold = float(degraded_alert_threshold_seconds)
         self._owner_alert_cooldown = float(owner_alert_cooldown_seconds)
 
@@ -129,14 +131,23 @@ class WatchdogSupervisor:
         return _pulse
 
     async def _maybe_notify_owner(self, worker: _ManagedWorker, *, recovered: bool = False) -> None:
-        """Send a concise rate-limited degradation or recovery notice to the Owner (`ADMIN_ID`)."""
-        if self._owner_alert_callback is None:
-            return
+        """Record Watchdog degradation/recovery in structured logs; Telegram Owner alerts muted by default."""
         now = time.monotonic()
         if recovered:
             if not worker.alerted_degraded:
                 return
             worker.alerted_degraded = False
+            logger.info(
+                "Watchdog worker recovered",
+                extra={
+                    "ctx": {
+                        "worker": worker.name,
+                        "restart_count": worker.restart_count,
+                    }
+                },
+            )
+            if not self._enable_owner_alerts or self._owner_alert_callback is None:
+                return
             msg = (
                 f"✅ <b>Watchdog Recovery</b>\n"
                 f"Worker <code>{html.escape(worker.name)}</code> is healthy again "
@@ -152,6 +163,19 @@ class WatchdogSupervisor:
             return
         worker.last_owner_alert_mono = now
         worker.alerted_degraded = True
+        logger.warning(
+            "Watchdog worker degraded; auto-recovery active",
+            extra={
+                "ctx": {
+                    "worker": worker.name,
+                    "status": worker.status,
+                    "restart_count": worker.restart_count,
+                    "last_error": (worker.last_error or "Stalled or repeated restarts")[:180],
+                }
+            },
+        )
+        if not self._enable_owner_alerts or self._owner_alert_callback is None:
+            return
         err_line = html.escape((worker.last_error or "Stalled or repeated restarts")[:180])
         msg = (
             f"⚠️ <b>Watchdog Worker Alert</b>\n"

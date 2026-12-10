@@ -286,6 +286,7 @@ class PeriodicHealthMonitor:
         ws_health_fn: Optional[DictProvider] = None,
         alert_telemetry_fn: Optional[DictProvider] = None,
         owner_alert_callback: Optional[OwnerAlertCallback] = None,
+        enable_owner_alerts: bool = False,
         interval_seconds: float = 60.0,
         per_probe_timeout_seconds: float = 3.0,
         cycle_timeout_seconds: float = 8.0,
@@ -300,6 +301,7 @@ class PeriodicHealthMonitor:
         self._ws_health_fn = ws_health_fn
         self._alert_telemetry_fn = alert_telemetry_fn
         self._owner_alert_callback = owner_alert_callback
+        self._enable_owner_alerts = bool(enable_owner_alerts)
 
         self._interval = max(5.0, float(interval_seconds))
         self._probe_timeout = max(0.2, float(per_probe_timeout_seconds))
@@ -600,10 +602,7 @@ class PeriodicHealthMonitor:
         )
 
     async def _evaluate_owner_alerts(self, snap: HealthSnapshot) -> None:
-        """Zero-false-alarm alerting: require consecutive failures + cooldown; send recovery notice."""
-        if self._owner_alert_callback is None:
-            return
-
+        """Track sustained degradation/recovery in structured logs; Telegram Owner alerts muted by default."""
         now = time.monotonic()
         current_issues: dict[str, str] = {}
 
@@ -622,7 +621,7 @@ class PeriodicHealthMonitor:
                     w_info.get("last_error") or f"Worker status={w_info.get('status')}"
                 )
 
-        # 1. Track consecutive failure streaks and alert only on sustained degradation
+        # 1. Track consecutive failure streaks and detect sustained degradation
         newly_alerting: list[tuple[str, str]] = []
         for comp, reason in current_issues.items():
             streak = self._failure_streaks.get(comp, 0) + 1
@@ -633,7 +632,7 @@ class PeriodicHealthMonitor:
                 self._alerted_components[comp] = reason
                 newly_alerting.append((comp, reason))
 
-        # 2. Detect recoveries for components that were previously alerted
+        # 2. Detect recoveries for components that were previously degraded
         recovered: list[str] = []
         for comp in list(self._failure_streaks.keys()):
             if comp not in current_issues:
@@ -643,32 +642,55 @@ class PeriodicHealthMonitor:
                     recovered.append(comp)
 
         if newly_alerting:
-            bullet_lines = [
-                f"• <code>{_esc(comp)}</code>: {_esc(reason[:140])}"
-                for comp, reason in newly_alerting
-            ]
-            msg = (
-                f"⚠️ <b>Periodic Health Check Alert ({snap.overall_status.upper()})</b>\n"
-                f"Sustained degradation detected (≥{self._failure_threshold} consecutive checks):\n"
-                + "\n".join(bullet_lines)
-                + "\n\nUse /health for the full diagnostic snapshot."
+            logger.warning(
+                "Periodic health check detected sustained degradation",
+                extra={
+                    "ctx": {
+                        "overall_status": snap.overall_status,
+                        "components": {c: r[:140] for c, r in newly_alerting},
+                    }
+                },
             )
-            try:
-                await self._owner_alert_callback(msg)
-            except Exception as exc:
-                logger.debug("Failed to send health check alert to Owner", extra={"ctx": {"error": str(exc)}})
+            if self._enable_owner_alerts and self._owner_alert_callback is not None:
+                bullet_lines = [
+                    f"• <code>{_esc(comp)}</code>: {_esc(reason[:140])}"
+                    for comp, reason in newly_alerting
+                ]
+                msg = (
+                    f"⚠️ <b>Periodic Health Check Alert ({snap.overall_status.upper()})</b>\n"
+                    f"Sustained degradation detected (≥{self._failure_threshold} consecutive checks):\n"
+                    + "\n".join(bullet_lines)
+                    + "\n\nUse /health for the full diagnostic snapshot."
+                )
+                try:
+                    await self._owner_alert_callback(msg)
+                except Exception as exc:
+                    logger.debug(
+                        "Failed to send health check alert to Owner",
+                        extra={"ctx": {"error": str(exc)}},
+                    )
 
         if recovered:
-            rec_list = ", ".join(f"<code>{_esc(c)}</code>" for c in sorted(recovered))
-            msg = (
-                f"✅ <b>Health Restored</b>\n"
-                f"Recovered component(s): {rec_list}\n"
-                f"Overall status: <b>{_esc(snap.overall_status.upper())}</b>"
+            logger.info(
+                "Periodic health check detected component recovery",
+                extra={
+                    "ctx": {
+                        "overall_status": snap.overall_status,
+                        "recovered": sorted(recovered),
+                    }
+                },
             )
-            try:
-                await self._owner_alert_callback(msg)
-            except Exception:
-                pass
+            if self._enable_owner_alerts and self._owner_alert_callback is not None:
+                rec_list = ", ".join(f"<code>{_esc(c)}</code>" for c in sorted(recovered))
+                msg = (
+                    f"✅ <b>Health Restored</b>\n"
+                    f"Recovered component(s): {rec_list}\n"
+                    f"Overall status: <b>{_esc(snap.overall_status.upper())}</b>"
+                )
+                try:
+                    await self._owner_alert_callback(msg)
+                except Exception:
+                    pass
 
     async def run_check_once(self, *, evaluate_alerts: bool = True) -> HealthSnapshot:
         """Run one strictly timeout-bounded health check cycle and cache the resulting snapshot."""

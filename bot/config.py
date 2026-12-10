@@ -536,6 +536,8 @@ class Settings:
     health_check_cycle_timeout_seconds: float = 8.0
     health_check_failure_threshold: int = 2
     health_check_alert_cooldown_seconds: float = 600.0
+    # Internal operational/watchdog/health Telegram notifications muted by default (logged only)
+    enable_internal_system_alerts: bool = False
 
     # Chains
     chains: dict[str, ChainConfig] = field(default_factory=build_default_chains)
@@ -635,5 +637,9 @@ class Settings:
             health_check_alert_cooldown_seconds=max(
                 60.0, _parse_float_env("HEALTH_CHECK_ALERT_COOLDOWN", 600.0)
             ),
+            enable_internal_system_alerts=os.getenv(
+                "ENABLE_INTERNAL_SYSTEM_ALERTS", "false"
+            ).strip().lower()
+            in ("1", "true", "yes"),
             chains=build_default_chains(),
         )

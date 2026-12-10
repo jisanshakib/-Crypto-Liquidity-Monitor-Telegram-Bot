@@ -85,6 +85,7 @@ async def run_application(settings: Optional[Settings] = None) -> None:
         persist_interval_seconds=cfg.watchdog_persist_interval_seconds,
         base_backoff_seconds=cfg.watchdog_base_backoff_seconds,
         max_backoff_seconds=cfg.watchdog_max_backoff_seconds,
+        enable_owner_alerts=cfg.enable_internal_system_alerts,
     )
 
     # Late-bound alert dispatch proxy connecting Web3Monitor -> TelegramAdminBot
@@ -126,8 +127,13 @@ async def run_application(settings: Optional[Settings] = None) -> None:
     )
     telegram_bot_ref.append(telegram_bot)
 
-    # Wire rate-limited Watchdog degradation/recovery alerts directly to Owner (`ADMIN_ID`)
-    watchdog.set_owner_alert_callback(telegram_bot.send_owner_alert)
+    # Internal Watchdog & periodic health Telegram alerts are muted by default
+    # (all self-healing, retries, circuit breakers, and structured console logs remain active).
+    owner_alert_cb = (
+        telegram_bot.send_owner_alert if cfg.enable_internal_system_alerts else None
+    )
+    if owner_alert_cb is not None:
+        watchdog.set_owner_alert_callback(owner_alert_cb)
 
     # Periodic non-blocking Cron Health Monitor (single source of truth for /health & Telegram)
     health_monitor = PeriodicHealthMonitor(
@@ -137,7 +143,8 @@ async def run_application(settings: Optional[Settings] = None) -> None:
         rpc_health_fn=monitor.get_rpc_health,
         ws_health_fn=monitor.get_ws_health,
         alert_telemetry_fn=telegram_bot.get_delivery_telemetry,
-        owner_alert_callback=telegram_bot.send_owner_alert,
+        owner_alert_callback=owner_alert_cb,
+        enable_owner_alerts=cfg.enable_internal_system_alerts,
         interval_seconds=cfg.health_check_interval_seconds,
         per_probe_timeout_seconds=cfg.health_check_probe_timeout_seconds,
         cycle_timeout_seconds=cfg.health_check_cycle_timeout_seconds,

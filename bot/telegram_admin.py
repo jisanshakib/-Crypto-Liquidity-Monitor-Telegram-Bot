@@ -338,7 +338,11 @@ def format_priority_outgoing_alert_html(alert: WalletAlert) -> str:
     return "\n".join(lines)
 
 
-def format_wallet_window_report_html(report: WalletWindowReport) -> str:
+def format_wallet_window_report_html(
+    report: WalletWindowReport,
+    *,
+    target_tokens_label: Optional[str] = None,
+) -> str:
     """Render an ultra-clean, count-only 24h / 48h / 72h Target Wallet Activity Summary."""
     title_addr = (
         f"{esc(report.wallet_label)} (<code>{esc(short_addr(report.wallet_address))}</code>)"
@@ -368,14 +372,20 @@ def format_wallet_window_report_html(report: WalletWindowReport) -> str:
         "━━━━━━━━━━━━━━━━━━",
         f"🎯 <b>Wallet:</b> {title_addr} ({wallet_link})",
         f"📄 <code>{esc(report.wallet_address)}</code>",
-        "",
-        f"🔢 <b>Total Transactions:</b> <b>{total_cnt:,}</b>",
-        f"📥 <b>Total Incoming:</b> <b>{in_cnt:,}</b>",
-        f"📤 <b>Total Outgoing:</b> <b>{out_cnt:,}</b>",
-        f"🔥 <b>Special Outgoing (&gt;$100 USD):</b> <b>{special_cnt:,}</b>",
-        "━━━━━━━━━━━━━━━━━━",
-        status_line,
     ]
+    if target_tokens_label:
+        lines.append(f"🪙 <b>Target Filter:</b> {esc(target_tokens_label)}")
+    lines.extend(
+        [
+            "",
+            f"🔢 <b>Total Transactions:</b> <b>{total_cnt:,}</b>",
+            f"📥 <b>Total Incoming:</b> <b>{in_cnt:,}</b>",
+            f"📤 <b>Total Outgoing:</b> <b>{out_cnt:,}</b>",
+            f"🔥 <b>Special Outgoing (&gt;$100 USD):</b> <b>{special_cnt:,}</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            status_line,
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -656,7 +666,13 @@ class TelegramAdminBot:
         )
 
     async def send_owner_alert(self, html_body: str) -> bool:
-        """Send a high-priority operational/Watchdog alert directly to the Owner (`ADMIN_ID`)."""
+        """Internal system/Watchdog/health alert sender — muted in Telegram by default (logged only)."""
+        if not getattr(self._settings, "enable_internal_system_alerts", False):
+            logger.info(
+                "Internal system Telegram alert suppressed (muted by configuration)",
+                extra={"ctx": {"preview": html_body[:160]}},
+            )
+            return False
         if self._app is None:
             return False
         return await self._send_single_message(
@@ -1312,18 +1328,30 @@ class TelegramAdminBot:
     # Target Wallet View Builders
     # -------------------------------------------------------------------------
     def _format_wallet_targets_label(self, chain_key: str, targets: list[str]) -> str:
-        if not targets or any(t.upper() == "ALL" for t in targets):
+        if not targets:
+            return "None"
+        if any(t.strip().upper() == "ALL" for t in targets):
             return "All Tracked Tokens (Native + Stablecoins + Custom)"
         chain = self._settings.chains.get(chain_key.lower())
         labels: list[str] = []
-        for t in targets:
-            if t.upper() == "NATIVE":
-                labels.append(chain.native_symbol if chain else "NATIVE")
+        seen: set[str] = set()
+        for raw in targets:
+            t = raw.strip()
+            if not t:
+                continue
+            up = t.upper()
+            if up == "NATIVE" or (chain and up == chain.native_symbol.upper()):
+                lbl = chain.native_symbol if chain else "NATIVE"
             elif chain and t.lower() in chain.builtin_tokens:
-                labels.append(chain.builtin_tokens[t.lower()].symbol)
+                lbl = chain.builtin_tokens[t.lower()].symbol
+            elif is_valid_evm_address(t):
+                lbl = short_addr(t)
             else:
-                labels.append(short_addr(t))
-        return ", ".join(labels)
+                lbl = up
+            if lbl not in seen:
+                seen.add(lbl)
+                labels.append(lbl)
+        return ", ".join(labels) or "None"
 
     async def _build_wallet_list_view(self, page: int) -> tuple[str, Any]:
         wallets = await self._db.list_watched_wallets()
@@ -1998,7 +2026,10 @@ class TelegramAdminBot:
                     target_tokens=w.target_tokens,
                     wallet_label=w.label,
                 )
-                report_html = format_wallet_window_report_html(report)
+                report_html = format_wallet_window_report_html(
+                    report,
+                    target_tokens_label=self._format_wallet_targets_label(w.chain, w.target_tokens),
+                )
                 kb = InlineKeyboardMarkup(
                     [
                         [
@@ -2742,7 +2773,22 @@ class TelegramAdminBot:
         except Exception:
             latest_block = 0
 
-        targets = list(flow.selected_asset_keys) if flow.selected_asset_keys else ["ALL"]
+        raw_targets = list(flow.selected_asset_keys) if flow.selected_asset_keys else ["ALL"]
+        if any(str(t).strip().upper() == "ALL" for t in raw_targets):
+            targets = ["ALL"]
+        else:
+            targets = []
+            seen_t: set[str] = set()
+            for raw_t in raw_targets:
+                s = str(raw_t).strip()
+                if not s:
+                    continue
+                norm_t = "NATIVE" if s.upper() == "NATIVE" else (s.lower() if is_valid_evm_address(s) else s.upper())
+                if norm_t not in seen_t:
+                    seen_t.add(norm_t)
+                    targets.append(norm_t)
+            if not targets:
+                targets = ["ALL"]
         wallet = WatchedWallet(
             chain=chain_key,
             wallet_address=flow.wallet_address,

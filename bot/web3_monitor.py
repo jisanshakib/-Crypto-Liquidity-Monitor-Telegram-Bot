@@ -652,34 +652,120 @@ class Web3LiquidityMonitor:
 
         return assets
 
+    async def _get_block_timestamp_iso(self, chain_key: str, block_number: int) -> str:
+        """Resolve accurate UTC ISO-8601 timestamp for `block_number` using cached block lookups.
+
+        Falls back to current UTC only if `block_number <= 0` or the RPC lookup fails/times out.
+        """
+        if block_number > 0:
+            try:
+                ts = await asyncio.wait_for(
+                    self.get_block_timestamp(chain_key, block_number),
+                    timeout=3.0,
+                )
+                if ts > 0:
+                    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+            except Exception as exc:
+                logger.debug(
+                    "Block timestamp lookup failed; falling back to current UTC",
+                    extra={
+                        "ctx": {
+                            "chain": chain_key,
+                            "block": block_number,
+                            "error": str(exc),
+                        }
+                    },
+                )
+        return utc_now_iso()
+
+    def _resolve_target_token_spec(
+        self, chain: ChainConfig, target_tokens: Optional[list[str]]
+    ) -> tuple[bool, bool, set[str]]:
+        """Normalize a wallet's `target_tokens` into `(allow_all, include_native, allowed_erc20_addrs)`.
+
+        - `target_tokens is None`: returns `(True, True, set())` (unrestricted ad-hoc mode).
+        - Empty list `[]`: returns `(False, False, set())` — never silently widens to `"ALL"`.
+        - Explicit `"ALL"`: returns `(True, True, set())`.
+        - Otherwise strictly matches `"NATIVE"` / `chain.native_symbol`, normalized EVM addresses,
+          and built-in/stablecoin token symbols for `chain`.
+        """
+        if target_tokens is None:
+            return True, True, set()
+        if not target_tokens:
+            return False, False, set()
+
+        include_native = False
+        allowed_erc20: set[str] = set()
+        native_sym_up = chain.native_symbol.upper()
+
+        for raw in target_tokens:
+            s = str(raw).strip()
+            if not s:
+                continue
+            up = s.upper()
+            if up == "ALL":
+                return True, True, set()
+            if up == "NATIVE" or up == native_sym_up:
+                include_native = True
+                continue
+            if is_valid_evm_address(s):
+                allowed_erc20.add(s.lower())
+                continue
+            # Resolve symbol (e.g. "USDT", "USDC", "DAI") against chain's built-in assets & stablecoins
+            for asset in chain.builtin_tokens.values():
+                if asset.symbol.upper() == up:
+                    if asset.is_native:
+                        include_native = True
+                    elif asset.address:
+                        allowed_erc20.add(asset.address.lower())
+            for addr_l, (sym, _) in chain.stablecoins.items():
+                if sym.upper() == up:
+                    allowed_erc20.add(addr_l.lower())
+
+        return False, include_native, allowed_erc20
+
     async def resolve_wallet_target_assets(
         self, chain_key: str, target_tokens: list[str]
     ) -> list[TrackedAsset]:
-        """Resolve a wallet's `target_tokens` list (`['ALL']` or specific keys/addresses) into TrackedAssets."""
-        assets = await self.resolve_chain_assets(chain_key)
-        if not target_tokens or any(t.upper() == "ALL" for t in target_tokens):
+        """Resolve a wallet's `target_tokens` list (`['ALL']` or specific keys/addresses/symbols) into TrackedAssets."""
+        chain = self._chains[chain_key.lower()]
+        assets = await self.resolve_chain_assets(chain.key)
+        allow_all, include_native, allowed_erc20 = self._resolve_target_token_spec(
+            chain, target_tokens
+        )
+        if allow_all:
             return list(assets.values())
 
-        selected: list[TrackedAsset] = []
-        seen: set[str] = set()
+        # Also resolve any custom watched-token symbols present in `assets`
         for raw in target_tokens:
-            key = "NATIVE" if raw.upper() == "NATIVE" else raw.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            if key in assets:
-                selected.append(assets[key])
-            elif is_valid_evm_address(raw):
-                meta = await self.fetch_token_metadata(chain_key, raw)
+            s = str(raw).strip()
+            up = s.upper()
+            if up and up not in ("ALL", "NATIVE") and not is_valid_evm_address(s):
+                for asset in assets.values():
+                    if asset.symbol.upper() == up:
+                        if asset.is_native:
+                            include_native = True
+                        elif asset.address:
+                            allowed_erc20.add(asset.address.lower())
+
+        selected: list[TrackedAsset] = []
+        if include_native and "NATIVE" in assets:
+            selected.append(assets["NATIVE"])
+
+        for addr_l in sorted(allowed_erc20):
+            if addr_l in assets:
+                selected.append(assets[addr_l])
+            elif is_valid_evm_address(addr_l):
+                meta = await self.fetch_token_metadata(chain.key, addr_l)
                 selected.append(
                     TrackedAsset(
-                        key=raw.lower(),
+                        key=addr_l,
                         symbol=meta.symbol,
                         name=meta.name,
                         decimals=meta.decimals,
                         address=meta.address,
                         is_native=False,
-                        is_stablecoin=raw.lower() in self._chains[chain_key.lower()].stablecoins,
+                        is_stablecoin=addr_l in chain.stablecoins,
                     )
                 )
         return selected
@@ -1287,16 +1373,29 @@ class Web3LiquidityMonitor:
             threshold = float(wallet.min_usd_threshold)
         return enabled, threshold
 
-    def _wallet_targets_asset(self, wallet: WatchedWallet, asset_key: str) -> bool:
-        targets = wallet.target_tokens or ["ALL"]
-        if any(t.upper() == "ALL" for t in targets):
+    def _wallet_targets_asset(
+        self,
+        chain: ChainConfig,
+        wallet: WatchedWallet,
+        *,
+        token_address: Optional[str] = None,
+        is_native: bool = False,
+    ) -> bool:
+        """Strictly verify whether `wallet`'s configured target tokens include this ERC-20 or native asset.
+
+        Returns False for any token NOT explicitly included in `wallet.target_tokens`
+        (unless `"ALL"` mode was explicitly chosen for this wallet).
+        """
+        allow_all, include_native, allowed_erc20 = self._resolve_target_token_spec(
+            chain, wallet.target_tokens
+        )
+        if allow_all:
             return True
-        norm_key = "NATIVE" if asset_key.upper() == "NATIVE" else asset_key.lower()
-        for t in targets:
-            tk = "NATIVE" if t.upper() == "NATIVE" else t.lower()
-            if tk == norm_key:
-                return True
-        return False
+        if is_native:
+            return include_native
+        if not token_address:
+            return False
+        return token_address.strip().lower() in allowed_erc20
 
     async def _handle_wallet_transfer_log(
         self,
@@ -1304,7 +1403,11 @@ class Web3LiquidityMonitor:
         log: dict[str, Any],
         watched_wallets: list[WatchedWallet],
     ) -> None:
-        """Evaluate an ERC-20 Transfer log for incoming increases & priority outgoing transfers."""
+        """Evaluate an ERC-20 Transfer log for incoming increases & priority outgoing transfers.
+
+        Strictly enforces each watched wallet's configured `target_tokens` filter for BOTH
+        incoming (`IN`) and outgoing (`OUT` / Priority Outgoing) events.
+        """
         token_addr = normalize_address(str(log.get("address") or ZERO_ADDRESS))
         token_lower = token_addr.lower()
         from_addr, to_addr, raw_val = decode_transfer_log(log)
@@ -1317,10 +1420,12 @@ class Web3LiquidityMonitor:
         log_index = parse_hex_int(log.get("logIndex", 0))
         block_number = parse_hex_int(log.get("blockNumber", 0))
 
-        # Match wallets on either receiving (IN) or sending (OUT) side
+        # Match wallets on either receiving (IN) or sending (OUT) side with strict target-token filtering
         matched: list[tuple[WatchedWallet, str, str]] = []
         for w in watched_wallets:
-            if not w.is_active or not self._wallet_targets_asset(w, token_lower):
+            if not w.is_active:
+                continue
+            if not self._wallet_targets_asset(chain, w, token_address=token_lower, is_native=False):
                 continue
             w_lower = w.wallet_address.lower()
             if w_lower == to_lower:
@@ -1348,7 +1453,7 @@ class Web3LiquidityMonitor:
         amount_human = raw_to_human(raw_val, asset.decimals)
         price_usd = await self._price_engine.get_quote_token_price_usd(chain.key, token_addr)
         amount_usd = amount_human * price_usd if price_usd > 0 else Decimal("0")
-        ts_iso = utc_now_iso()
+        ts_iso = await self._get_block_timestamp_iso(chain.key, block_number)
 
         for wallet, direction, counterparty in matched:
             event_key = f"{tx_hash}:{log_index}:{wallet.wallet_address.lower()}:{direction}"
@@ -1417,13 +1522,15 @@ class Web3LiquidityMonitor:
     ) -> None:
         """Concurrently detect native coin (ETH/BNB/POL) balance increases and priority outflows."""
         native_wallets = [
-            w for w in watched_wallets if w.is_active and self._wallet_targets_asset(w, "NATIVE")
+            w
+            for w in watched_wallets
+            if w.is_active and self._wallet_targets_asset(chain, w, is_native=True)
         ]
         if not native_wallets:
             return
 
         native_price = await self._price_engine.get_native_price_usd(chain.key)
-        ts_iso = utc_now_iso()
+        ts_iso = await self._get_block_timestamp_iso(chain.key, latest_block)
         sem = asyncio.Semaphore(6)
 
         async def _check_one(wallet: WatchedWallet) -> None:
@@ -1552,16 +1659,22 @@ class Web3LiquidityMonitor:
 
         from_block = max(effective_cursor + 1, head - self._max_catchup_blocks)
 
-        # Collect union of target ERC-20 addresses across active wallets
+        # Collect union of target ERC-20 addresses across active wallets & only include ERC-20-targeting wallets
         target_erc20_set: set[str] = set()
+        erc20_wallets: list[WatchedWallet] = []
         for w in wallets:
             resolved = await self.resolve_wallet_target_assets(chain.key, w.target_tokens)
-            for asset in resolved:
-                if not asset.is_native and asset.address:
-                    target_erc20_set.add(normalize_address(asset.address))
+            wallet_erc20s = [
+                normalize_address(asset.address)
+                for asset in resolved
+                if not asset.is_native and asset.address
+            ]
+            if wallet_erc20s:
+                target_erc20_set.update(wallet_erc20s)
+                erc20_wallets.append(w)
 
         target_erc20s = sorted(target_erc20_set)
-        padded_wallets = [encode_topic_address(w.wallet_address) for w in wallets]
+        padded_wallets = [encode_topic_address(w.wallet_address) for w in erc20_wallets]
 
         if target_erc20s and padded_wallets:
             in_res, out_res = await asyncio.gather(
@@ -1663,26 +1776,54 @@ class Web3LiquidityMonitor:
         hours: int = 24,
         target_tokens: Optional[list[str]] = None,
         wallet_label: Optional[str] = None,
-        max_rpc_chunks: int = 12,
-        hard_timeout_seconds: float = 9.0,
+        max_rpc_chunks: Optional[int] = None,
+        hard_timeout_seconds: float = 9.5,
         special_outgoing_usd: Decimal = Decimal("100"),
+        max_scan_blocks: int = 1_200_000,
     ) -> WalletWindowReport:
-        """Ultra-fast count-focused 24h / 48h / 72h wallet activity summary.
+        """Ultra-fast, accurate count-focused 24h / 48h / 72h wallet activity summary.
 
-        1. Queries indexed PostgreSQL `wallet_events` FIRST for instant counts.
-        2. Runs bounded supplemental on-chain `eth_getLogs` strictly filtered by the
-           target wallet's padded `topic1` (OUT) and `topic2` (IN) under a hard timeout
-           (`hard_timeout_seconds`, default 9s) so reports never hang.
-        3. Deduplicates DB + on-chain events and computes exact counts including
+        1. Strictly resolves the wallet's `target_tokens` filter (or all tracked tokens only when
+           `target_tokens` is `None` or explicitly contains `"ALL"`).
+        2. Queries indexed PostgreSQL `wallet_events` FIRST with `block_timestamp >= cutoff_utc`
+           and strict target-token filtering for instant counts.
+        3. Runs supplemental on-chain `eth_getLogs` spanning the true estimated block range for
+           `hours` (24h / 48h / 72h) filtered strictly by target ERC-20 contracts and padded
+           `topic1` (OUT) / `topic2` (IN), under a strict hard timeout so reports never hang.
+        4. Filters every on-chain event strictly by `est_ts >= cutoff_ts` and target token,
+           deduplicates DB + on-chain events, and computes exact counts including
            `special_outgoing_gt_100_count` (outgoing transfers strictly > $100 USD).
         """
         chain = self._chains[chain_key.lower()]
         norm_wallet = normalize_address(wallet_address)
+        eff_hours = max(1, int(hours))
         now_ts = int(time.time())
-        cutoff_ts = now_ts - max(1, int(hours)) * 3600
+        cutoff_ts = now_ts - eff_hours * 3600
 
-        # 1. Instant DB-indexed events load (fast indexed Postgres lookup)
-        db_events = await self._db.list_wallet_events_since(chain.key, norm_wallet, hours)
+        # Resolve strict target-token filter for both DB lookup and supplemental on-chain scan
+        eff_targets = ["ALL"] if target_tokens is None else list(target_tokens)
+        allow_all, include_native, allowed_erc20_spec = self._resolve_target_token_spec(
+            chain, eff_targets
+        )
+        resolved_assets = await self.resolve_wallet_target_assets(chain.key, eff_targets)
+        assets_by_addr = {
+            a.address.lower(): a for a in resolved_assets if not a.is_native and a.address
+        }
+        eff_include_native = True if allow_all else (
+            include_native or any(a.is_native for a in resolved_assets)
+        )
+        allowed_erc20_for_db: Optional[list[str]] = (
+            None if allow_all else sorted(allowed_erc20_spec | set(assets_by_addr.keys()))
+        )
+
+        # 1. Instant DB-indexed events load (strictly filtered by cutoff_utc & target tokens)
+        db_events = await self._db.list_wallet_events_since(
+            chain.key,
+            norm_wallet,
+            eff_hours,
+            allowed_token_addresses=allowed_erc20_for_db,
+            include_native=eff_include_native,
+        )
         records: dict[tuple[str, int, str], WalletTransferRecord] = {}
         for ev in db_events:
             key = (ev.tx_hash.lower(), int(ev.log_index), ev.direction.upper())
@@ -1709,24 +1850,33 @@ class Web3LiquidityMonitor:
                 chain.key, cutoff_ts
             )
             latest_block = head_blk
-            max_span = max(1, chain.max_log_block_range) * max(1, int(max_rpc_chunks))
             effective_from = start_block
-            if latest_block - start_block > max_span:
-                effective_from = latest_block - max_span
+
+            # Only clamp against extreme anomaly spans; never clamp true 24h/48h/72h windows to tiny spans
+            safety_cap = max(1, int(max_scan_blocks))
+            if max_rpc_chunks is not None:
+                safety_cap = min(
+                    safety_cap,
+                    max(chain.max_log_block_range, 5_000) * max(1, int(max_rpc_chunks)),
+                )
+            if latest_block - start_block > safety_cap:
+                effective_from = latest_block - safety_cap
                 note = (
-                    f"Indexed DB covers full {hours}h; supplemental on-chain scan capped "
-                    f"to latest {max_span:,} blocks."
+                    f"Indexed DB covers full {eff_hours}h; supplemental on-chain scan capped "
+                    f"to latest {safety_cap:,} blocks."
                 )
 
-            resolved_assets = await self.resolve_wallet_target_assets(
-                chain.key, target_tokens or ["ALL"]
-            )
-            assets_by_addr = {
-                a.address.lower(): a for a in resolved_assets if not a.is_native and a.address
-            }
-            erc20_addrs = [normalize_address(a) for a in assets_by_addr.keys()]
+            erc20_addrs = [normalize_address(a) for a in sorted(assets_by_addr.keys())]
             if not erc20_addrs:
                 return
+
+            # Single-wallet filtered eth_getLogs returns small payloads: use larger chunks
+            # (with automatic recursive midpoint splitting if an RPC enforces a smaller range)
+            total_span = max(1, latest_block - effective_from + 1)
+            window_chunk_size = max(
+                chain.max_log_block_range,
+                min(10_000, max(5_000, (total_span + 17) // 18)),
+            )
 
             padded_wallet = encode_topic_address(norm_wallet)
             in_logs, out_logs = await asyncio.gather(
@@ -1736,7 +1886,8 @@ class Web3LiquidityMonitor:
                     latest_block,
                     erc20_addrs,
                     [TOPIC_TRANSFER, None, padded_wallet],
-                    max_concurrency=4,
+                    max_concurrency=6,
+                    chunk_size_override=window_chunk_size,
                 ),
                 self._get_logs_adaptive(
                     chain,
@@ -1744,7 +1895,8 @@ class Web3LiquidityMonitor:
                     latest_block,
                     erc20_addrs,
                     [TOPIC_TRANSFER, padded_wallet, None],
-                    max_concurrency=4,
+                    max_concurrency=6,
+                    chunk_size_override=window_chunk_size,
                 ),
             )
 
@@ -1758,12 +1910,13 @@ class Web3LiquidityMonitor:
                     )
                 return price_cache[kl]
 
-            def _interp_iso(blk_num: int) -> str:
-                span_blks = max(1, latest_block - start_block)
+            def _interp_ts(blk_num: int) -> int:
+                if latest_block <= start_block:
+                    return latest_ts
+                span_blks = latest_block - start_block
                 span_secs = max(0, latest_ts - start_ts)
-                ratio = max(0.0, min(1.0, (blk_num - start_block) / span_blks))
-                ts = int(start_ts + ratio * span_secs)
-                return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+                ratio = (blk_num - start_block) / span_blks
+                return int(start_ts + ratio * span_secs)
 
             async def _ingest_logs(logs: list[dict[str, Any]], direction: str) -> None:
                 for log in logs:
@@ -1774,16 +1927,19 @@ class Web3LiquidityMonitor:
                         if key in records:
                             continue
                         t_addr = normalize_address(str(log.get("address") or ZERO_ADDRESS))
+                        asset = assets_by_addr.get(t_addr.lower())
+                        if asset is None:
+                            continue
                         from_a, to_a, raw_v = decode_transfer_log(log)
                         if raw_v <= 0:
                             continue
-                        asset = assets_by_addr.get(t_addr.lower())
-                        if asset is None:
+                        blk = parse_hex_int(log.get("blockNumber", 0))
+                        est_ts = _interp_ts(blk)
+                        if est_ts < cutoff_ts:
                             continue
                         amt = raw_to_human(raw_v, asset.decimals)
                         px = await _token_price(t_addr)
                         usd = amt * px if px > 0 else Decimal("0")
-                        blk = parse_hex_int(log.get("blockNumber", 0))
                         counterparty = from_a if direction == "IN" else to_a
                         records[key] = WalletTransferRecord(
                             direction=direction,
@@ -1794,7 +1950,7 @@ class Web3LiquidityMonitor:
                             tx_hash=tx_hash,
                             counterparty=counterparty,
                             block_number=blk,
-                            block_timestamp=_interp_iso(blk),
+                            block_timestamp=datetime.fromtimestamp(est_ts, tz=timezone.utc).isoformat(),
                         )
                     except Exception:
                         continue
@@ -1802,7 +1958,7 @@ class Web3LiquidityMonitor:
             await _ingest_logs(in_logs, "IN")
             await _ingest_logs(out_logs, "OUT")
 
-        # 2. Enforce strict hard timeout (default 9s) on supplemental on-chain catch-up
+        # 2. Enforce strict hard timeout (default 9.5s) on supplemental on-chain catch-up
         try:
             await asyncio.wait_for(
                 _supplemental_onchain_scan(),
@@ -1812,21 +1968,21 @@ class Web3LiquidityMonitor:
             timed_out = True
             note = (
                 f"On-chain RPC timed out after {int(hard_timeout_seconds)}s — "
-                f"showing instant indexed DB counts for the last {hours}h."
+                f"showing instant indexed DB counts for the last {eff_hours}h."
             )
             logger.warning(
                 "Wallet window report on-chain scan timed out; returning DB counts",
-                extra={"ctx": {"chain": chain.key, "wallet": norm_wallet, "hours": hours}},
+                extra={"ctx": {"chain": chain.key, "wallet": norm_wallet, "hours": eff_hours}},
             )
         except Exception as exc:
             timed_out = True
             note = (
                 f"On-chain RPC unavailable ({str(exc)[:60]}) — "
-                f"showing indexed DB counts for the last {hours}h."
+                f"showing indexed DB counts for the last {eff_hours}h."
             )
             logger.warning(
                 "Wallet window report on-chain scan failed; returning DB counts",
-                extra={"ctx": {"chain": chain.key, "hours": hours, "error": str(exc)}},
+                extra={"ctx": {"chain": chain.key, "hours": eff_hours, "error": str(exc)}},
             )
 
         incoming: list[WalletTransferRecord] = []
@@ -1855,12 +2011,29 @@ class Web3LiquidityMonitor:
 
         in_cnt = len(incoming)
         out_cnt = len(outgoing)
+        logger.info(
+            "Wallet window report computed",
+            extra={
+                "ctx": {
+                    "chain": chain.key,
+                    "wallet": norm_wallet,
+                    "hours": eff_hours,
+                    "from_block": effective_from,
+                    "to_block": latest_block,
+                    "total_count": in_cnt + out_cnt,
+                    "incoming_count": in_cnt,
+                    "outgoing_count": out_cnt,
+                    "special_outgoing_gt_100_count": special_outgoing_gt_100,
+                    "timed_out": timed_out,
+                }
+            },
+        )
         return WalletWindowReport(
             chain=chain.key,
             chain_name=chain.name,
             wallet_address=norm_wallet,
             wallet_label=wallet_label,
-            hours=hours,
+            hours=eff_hours,
             explorer_url=chain.explorer_url,
             from_block=effective_from,
             to_block=latest_block,
@@ -2036,12 +2209,18 @@ class Web3LiquidityMonitor:
         # 3. Subscribe to ERC-20 Transfer logs (incoming & outgoing) for watched target wallets
         if watched_wallets:
             erc20_set: set[str] = set()
+            erc20_wallets: list[WatchedWallet] = []
             for w in watched_wallets:
-                for asset in await self.resolve_wallet_target_assets(chain.key, w.target_tokens):
-                    if not asset.is_native and asset.address:
-                        erc20_set.add(normalize_address(asset.address))
+                wallet_erc20s = [
+                    normalize_address(asset.address)
+                    for asset in await self.resolve_wallet_target_assets(chain.key, w.target_tokens)
+                    if not asset.is_native and asset.address
+                ]
+                if wallet_erc20s:
+                    erc20_set.update(wallet_erc20s)
+                    erc20_wallets.append(w)
             erc20_list = sorted(erc20_set)
-            padded_wallets = [encode_topic_address(w.wallet_address) for w in watched_wallets]
+            padded_wallets = [encode_topic_address(w.wallet_address) for w in erc20_wallets]
             if erc20_list and padded_wallets:
                 for topic_filter in (
                     [TOPIC_TRANSFER, None, padded_wallets],
@@ -2127,7 +2306,20 @@ class Web3LiquidityMonitor:
         except RPCError as exc:
             msg = str(exc).lower()
             span = end_blk - start_blk
-            if span >= 10 and ("range" in msg or "limit" in msg or "too many" in msg):
+            if span >= 10 and any(
+                k in msg
+                for k in (
+                    "range",
+                    "limit",
+                    "too many",
+                    "exceed",
+                    "maximum",
+                    "max block",
+                    "more than",
+                    "response size",
+                    "block interval",
+                )
+            ):
                 mid = start_blk + (span // 2)
                 logger.warning(
                     "Splitting eth_getLogs block range due to RPC limit",
@@ -2149,12 +2341,17 @@ class Web3LiquidityMonitor:
         topics: list[Any],
         *,
         max_concurrency: int = 1,
+        chunk_size_override: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         """Query eth_getLogs in safe chunks with optional bounded concurrency & recursive splitting."""
         if not addresses or from_block > to_block:
             return []
 
-        chunk_size = max(1, chain.max_log_block_range)
+        chunk_size = (
+            max(1, int(chunk_size_override))
+            if chunk_size_override is not None
+            else max(1, chain.max_log_block_range)
+        )
         ranges: list[tuple[int, int]] = []
         cursor = from_block
         while cursor <= to_block:

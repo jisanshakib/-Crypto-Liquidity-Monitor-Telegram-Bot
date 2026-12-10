@@ -10,6 +10,7 @@ from typing import Optional
 
 from bot.config import Settings
 from bot.database import PostgresDatabase
+from bot.health_monitor import PeriodicHealthMonitor
 from bot.health_server import HealthServer
 from bot.logging_config import setup_logging
 from bot.models import LiquidityAlert, WalletAlert
@@ -125,13 +126,56 @@ async def run_application(settings: Optional[Settings] = None) -> None:
     )
     telegram_bot_ref.append(telegram_bot)
 
+    # Wire rate-limited Watchdog degradation/recovery alerts directly to Owner (`ADMIN_ID`)
+    watchdog.set_owner_alert_callback(telegram_bot.send_owner_alert)
+
+    # Periodic non-blocking Cron Health Monitor (single source of truth for /health & Telegram)
+    health_monitor = PeriodicHealthMonitor(
+        chains=cfg.chains,
+        db=db,
+        watchdog=watchdog,
+        rpc_health_fn=monitor.get_rpc_health,
+        ws_health_fn=monitor.get_ws_health,
+        alert_telemetry_fn=telegram_bot.get_delivery_telemetry,
+        owner_alert_callback=telegram_bot.send_owner_alert,
+        interval_seconds=cfg.health_check_interval_seconds,
+        per_probe_timeout_seconds=cfg.health_check_probe_timeout_seconds,
+        cycle_timeout_seconds=cfg.health_check_cycle_timeout_seconds,
+        consecutive_failure_threshold=cfg.health_check_failure_threshold,
+        alert_cooldown_seconds=cfg.health_check_alert_cooldown_seconds,
+    )
+    telegram_bot.set_health_monitor(health_monitor)
+
     health_server = HealthServer(
         host=cfg.host,
         port=cfg.port,
         watchdog=watchdog,
         db=db,
         rpc_health_fn=monitor.get_rpc_health,
+        ws_health_fn=monitor.get_ws_health,
+        health_monitor=health_monitor,
     )
+
+    async def _db_retention_worker(heartbeat: Any) -> None:
+        """Periodic cleanup pruning expired rows older than DB_RETENTION_DAYS (always >72h)."""
+        interval_sec = max(3600.0, cfg.db_cleanup_interval_hours * 3600.0)
+        next_run = 0.0
+        while True:
+            now = asyncio.get_running_loop().time()
+            if now >= next_run:
+                try:
+                    await db.prune_old_events(retention_days=cfg.db_retention_days)
+                    heartbeat("running", None)
+                except Exception as exc:
+                    heartbeat("degraded", str(exc)[:180])
+                    logger.warning(
+                        "DB retention cleanup failed; will retry next cycle",
+                        extra={"ctx": {"error": str(exc)}},
+                    )
+                next_run = now + interval_sec
+            else:
+                heartbeat("running", None)
+            await asyncio.sleep(30.0)
 
     # 4. Register all critical workers with the Watchdog Supervisor
     watchdog.register_worker(
@@ -143,6 +187,18 @@ async def run_application(settings: Optional[Settings] = None) -> None:
         "telegram_bot",
         telegram_bot.run,
         heartbeat_timeout_seconds=cfg.watchdog_heartbeat_timeout_seconds,
+    )
+    watchdog.register_worker(
+        "db_retention_cleanup",
+        _db_retention_worker,
+        heartbeat_timeout_seconds=120.0,
+    )
+    watchdog.register_worker(
+        "health_check_cron",
+        health_monitor.run,
+        heartbeat_timeout_seconds=max(
+            90.0, cfg.health_check_interval_seconds * 2.5
+        ),
     )
 
     for chain_key in cfg.chains:

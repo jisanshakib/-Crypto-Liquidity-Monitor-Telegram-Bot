@@ -328,7 +328,7 @@ class WalletTransferRecord:
 
 @dataclass
 class WalletWindowReport:
-    """Aggregated 24h / 48h / 72h incoming & outgoing report for a target wallet."""
+    """Fast count-focused 24h / 48h / 72h activity summary for a target wallet."""
 
     chain: str
     chain_name: str
@@ -338,6 +338,11 @@ class WalletWindowReport:
     explorer_url: str
     from_block: int
     to_block: int
+    total_count: int = 0
+    incoming_count: int = 0
+    outgoing_count: int = 0
+    special_outgoing_gt_100_count: int = 0
+    timed_out: bool = False
     incoming: list[WalletTransferRecord] = field(default_factory=list)
     outgoing: list[WalletTransferRecord] = field(default_factory=list)
     total_in_usd: Decimal = Decimal("0")

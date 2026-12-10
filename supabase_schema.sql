@@ -149,8 +149,27 @@ CREATE TABLE IF NOT EXISTS public.wallet_events (
 CREATE INDEX IF NOT EXISTS idx_wallet_events_wallet_ts
     ON public.wallet_events (chain, wallet_address, block_timestamp DESC);
 
+CREATE INDEX IF NOT EXISTS idx_wallet_events_wallet_lower_ts
+    ON public.wallet_events (chain, LOWER(wallet_address), block_timestamp DESC);
+
+CREATE INDEX IF NOT EXISTS idx_wallet_events_block_ts
+    ON public.wallet_events (block_timestamp);
+
 CREATE INDEX IF NOT EXISTS idx_wallet_events_tx_log
     ON public.wallet_events (tx_hash, log_index);
+
+CREATE INDEX IF NOT EXISTS idx_processed_events_created_at
+    ON public.processed_events (created_at);
+
+
+-- 8b. Smart Block Cursor / Checkpoint Table per Chain & Watcher Type
+CREATE TABLE IF NOT EXISTS public.chain_cursors (
+    chain           TEXT NOT NULL,
+    watcher_type    TEXT NOT NULL,
+    last_block      BIGINT NOT NULL DEFAULT 0,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (chain, watcher_type)
+);
 
 
 -- 9. Automatic updated_at Trigger Function
@@ -196,6 +215,7 @@ ALTER TABLE public.bot_admins ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bot_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.watched_wallets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.wallet_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.chain_cursors ENABLE ROW LEVEL SECURITY;
 
 -- Add service_role policies when running on Supabase (no-op on standard PostgreSQL)
 DO $$
@@ -247,6 +267,12 @@ BEGIN
             SELECT 1 FROM pg_policies WHERE tablename = 'wallet_events' AND policyname = 'service_role_all_wallet_events'
         ) THEN
             CREATE POLICY service_role_all_wallet_events ON public.wallet_events
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'chain_cursors' AND policyname = 'service_role_all_chain_cursors'
+        ) THEN
+            CREATE POLICY service_role_all_chain_cursors ON public.chain_cursors
                 FOR ALL TO service_role USING (true) WITH CHECK (true);
         END IF;
     END IF;

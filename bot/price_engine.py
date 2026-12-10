@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -216,22 +217,46 @@ class PriceEngine:
 
             return Decimal("0")
 
-    async def _fetch_defillama_price(self, coin_key: str) -> Optional[Decimal]:
+    async def _http_get_json(
+        self,
+        url: str,
+        *,
+        params: Optional[dict[str, str]] = None,
+        headers: Optional[dict[str, str]] = None,
+        max_attempts: int = 2,
+    ) -> Optional[Any]:
+        """Execute an HTTP GET JSON call with graceful jittered backoff on HTTP 429/5xx."""
         if aiohttp is None:
             return None
         if self._session is None or self._session.closed:
             await self.start()
         assert self._session is not None
 
+        for attempt in range(1, max_attempts + 1):
+            try:
+                async with self._session.get(url, params=params, headers=headers) as resp:
+                    if resp.status == 200:
+                        return await resp.json(content_type=None)
+                    if resp.status in (429, 500, 502, 503, 504) and attempt < max_attempts:
+                        retry_after = resp.headers.get("Retry-After")
+                        base = float(retry_after) if (retry_after and retry_after.isdigit()) else 0.75 * (2 ** (attempt - 1))
+                        await asyncio.sleep(min(base, 4.0) + random.uniform(0.05, 0.35))
+                        continue
+                    return None
+            except Exception:
+                if attempt < max_attempts:
+                    await asyncio.sleep(0.5 * attempt + random.uniform(0.05, 0.25))
+                    continue
+                return None
+        return None
+
+    async def _fetch_defillama_price(self, coin_key: str) -> Optional[Decimal]:
         url = f"https://coins.llama.fi/prices/current/{coin_key}"
         try:
-            async with self._session.get(url) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json(content_type=None)
-                coin = (data or {}).get("coins", {}).get(coin_key)
-                if coin and coin.get("price") is not None:
-                    return Decimal(str(coin["price"]))
+            data = await self._http_get_json(url)
+            coin = (data or {}).get("coins", {}).get(coin_key)
+            if coin and coin.get("price") is not None:
+                return to_decimal(coin["price"])
         except Exception as exc:
             logger.debug(
                 "DefiLlama price lookup failed",
@@ -240,12 +265,6 @@ class PriceEngine:
         return None
 
     async def _fetch_coingecko_price(self, coingecko_id: str) -> Optional[Decimal]:
-        if aiohttp is None:
-            return None
-        if self._session is None or self._session.closed:
-            await self.start()
-        assert self._session is not None
-
         url = "https://api.coingecko.com/api/v3/simple/price"
         params = {"ids": coingecko_id, "vs_currencies": "usd"}
         headers: dict[str, str] = {}
@@ -253,13 +272,10 @@ class PriceEngine:
             headers["x-cg-demo-api-key"] = self._coingecko_api_key
 
         try:
-            async with self._session.get(url, params=params, headers=headers) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json(content_type=None)
-                usd = (data or {}).get(coingecko_id, {}).get("usd")
-                if usd is not None:
-                    return Decimal(str(usd))
+            data = await self._http_get_json(url, params=params, headers=headers)
+            usd = (data or {}).get(coingecko_id, {}).get("usd")
+            if usd is not None:
+                return to_decimal(usd)
         except Exception as exc:
             logger.debug(
                 "CoinGecko price lookup failed",
@@ -270,35 +286,26 @@ class PriceEngine:
     async def _fetch_dexscreener_price(
         self, dexscreener_chain: str, token_address: str
     ) -> Optional[Decimal]:
-        if aiohttp is None:
-            return None
-        if self._session is None or self._session.closed:
-            await self.start()
-        assert self._session is not None
-
         url = f"https://api.dexscreener.com/latest/dex/tokens/{token_address}"
         try:
-            async with self._session.get(url) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json(content_type=None)
-                pairs = (data or {}).get("pairs") or []
-                matching = [
-                    p
-                    for p in pairs
-                    if str(p.get("chainId", "")).lower() == dexscreener_chain.lower()
-                    and p.get("priceUsd")
-                ]
-                if not matching:
-                    matching = [p for p in pairs if p.get("priceUsd")]
-                if not matching:
-                    return None
-                # Choose highest-liquidity pair for the cleanest reference price
-                best = max(
-                    matching,
-                    key=lambda p: to_decimal((p.get("liquidity") or {}).get("usd")),
-                )
-                return to_decimal(best.get("priceUsd"))
+            data = await self._http_get_json(url)
+            pairs = (data or {}).get("pairs") or []
+            matching = [
+                p
+                for p in pairs
+                if str(p.get("chainId", "")).lower() == dexscreener_chain.lower()
+                and p.get("priceUsd")
+            ]
+            if not matching:
+                matching = [p for p in pairs if p.get("priceUsd")]
+            if not matching:
+                return None
+            # Choose highest-liquidity pair for the cleanest reference price
+            best = max(
+                matching,
+                key=lambda p: to_decimal((p.get("liquidity") or {}).get("usd")),
+            )
+            return to_decimal(best.get("priceUsd"))
         except Exception as exc:
             logger.debug(
                 "DexScreener price lookup failed",

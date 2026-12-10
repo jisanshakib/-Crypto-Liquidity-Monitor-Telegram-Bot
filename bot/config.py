@@ -500,10 +500,12 @@ class Settings:
     port: int = 8080
     host: str = "0.0.0.0"
 
-    # Database pool tuning
+    # Database pool & retention tuning
     db_pool_min_size: int = 1
     db_pool_max_size: int = 10
     db_command_timeout_seconds: float = 15.0
+    db_retention_days: int = 10
+    db_cleanup_interval_hours: float = 6.0
 
     # Logging
     log_level: str = "INFO"
@@ -523,12 +525,17 @@ class Settings:
     price_cache_ttl_seconds: float = 60.0
     coingecko_api_key: Optional[str] = None
 
-    # Watchdog / self-healing tuning
+    # Watchdog / self-healing & periodic health check tuning
     watchdog_check_interval_seconds: float = 10.0
     watchdog_heartbeat_timeout_seconds: float = 90.0
     watchdog_persist_interval_seconds: float = 20.0
     watchdog_base_backoff_seconds: float = 2.0
     watchdog_max_backoff_seconds: float = 120.0
+    health_check_interval_seconds: float = 60.0
+    health_check_probe_timeout_seconds: float = 3.0
+    health_check_cycle_timeout_seconds: float = 8.0
+    health_check_failure_threshold: int = 2
+    health_check_alert_cooldown_seconds: float = 600.0
 
     # Chains
     chains: dict[str, ChainConfig] = field(default_factory=build_default_chains)
@@ -589,6 +596,8 @@ class Settings:
             db_pool_min_size=_parse_int_env("DB_POOL_MIN_SIZE", 1),
             db_pool_max_size=_parse_int_env("DB_POOL_MAX_SIZE", 10),
             db_command_timeout_seconds=_parse_float_env("DB_COMMAND_TIMEOUT", 15.0),
+            db_retention_days=max(4, _parse_int_env("DB_RETENTION_DAYS", 10)),
+            db_cleanup_interval_hours=max(1.0, _parse_float_env("DB_CLEANUP_INTERVAL_HOURS", 6.0)),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
             log_format=os.getenv("LOG_FORMAT", "json").strip().lower(),
             poll_interval_seconds=_parse_float_env("POLL_INTERVAL_SECONDS", 8.0),
@@ -611,5 +620,20 @@ class Settings:
             ),
             watchdog_base_backoff_seconds=_parse_float_env("WATCHDOG_BASE_BACKOFF", 2.0),
             watchdog_max_backoff_seconds=_parse_float_env("WATCHDOG_MAX_BACKOFF", 120.0),
+            health_check_interval_seconds=max(
+                10.0, _parse_float_env("HEALTH_CHECK_INTERVAL_SECONDS", 60.0)
+            ),
+            health_check_probe_timeout_seconds=max(
+                1.0, _parse_float_env("HEALTH_CHECK_PROBE_TIMEOUT", 3.0)
+            ),
+            health_check_cycle_timeout_seconds=max(
+                2.0, _parse_float_env("HEALTH_CHECK_CYCLE_TIMEOUT", 8.0)
+            ),
+            health_check_failure_threshold=max(
+                1, _parse_int_env("HEALTH_CHECK_FAILURE_THRESHOLD", 2)
+            ),
+            health_check_alert_cooldown_seconds=max(
+                60.0, _parse_float_env("HEALTH_CHECK_ALERT_COOLDOWN", 600.0)
+            ),
             chains=build_default_chains(),
         )

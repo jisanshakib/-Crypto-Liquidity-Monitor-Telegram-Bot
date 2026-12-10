@@ -59,6 +59,7 @@ liquidity-radar-bot/
    - `bot_users`
    - `watched_wallets`
    - `wallet_events`
+   - `chain_cursors`
 3. Copy your **Postgres Connection String**:
    - In Supabase: click **Connect** (top toolbar) → **Transaction Pooler** (recommended for Railway IPv4 compatibility, port `6543`) or **Direct Connection** (port `5432`).
    - Example:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import random
 import time
@@ -15,6 +16,7 @@ logger = logging.getLogger("bot.watchdog")
 
 HeartbeatCallback = Callable[[str, Optional[str]], None]
 WorkerFactory = Callable[[HeartbeatCallback], Awaitable[None]]
+OwnerAlertCallback = Callable[[str], Awaitable[bool]]
 
 
 @dataclass
@@ -31,6 +33,9 @@ class _ManagedWorker:
     consecutive_failures: int = 0
     last_error: Optional[str] = None
     next_restart_at: float = 0.0
+    degraded_since_mono: Optional[float] = None
+    last_owner_alert_mono: float = 0.0
+    alerted_degraded: bool = False
 
     def to_heartbeat(self) -> WorkerHeartbeat:
         return WorkerHeartbeat(
@@ -54,6 +59,9 @@ class WatchdogSupervisor:
         persist_interval_seconds: float = 20.0,
         base_backoff_seconds: float = 2.0,
         max_backoff_seconds: float = 120.0,
+        owner_alert_callback: Optional[OwnerAlertCallback] = None,
+        degraded_alert_threshold_seconds: float = 120.0,
+        owner_alert_cooldown_seconds: float = 600.0,
     ) -> None:
         self._db = db
         self._check_interval = check_interval_seconds
@@ -61,6 +69,9 @@ class WatchdogSupervisor:
         self._persist_interval = persist_interval_seconds
         self._base_backoff = base_backoff_seconds
         self._max_backoff = max_backoff_seconds
+        self._owner_alert_callback = owner_alert_callback
+        self._degraded_alert_threshold = float(degraded_alert_threshold_seconds)
+        self._owner_alert_cooldown = float(owner_alert_cooldown_seconds)
 
         self._workers: dict[str, _ManagedWorker] = {}
         self._stopping = False
@@ -68,6 +79,9 @@ class WatchdogSupervisor:
         self._started_at_iso = utc_now_iso()
         self._last_persist_mono = 0.0
         self._supervisor_task: Optional[asyncio.Task[Any]] = None
+
+    def set_owner_alert_callback(self, cb: OwnerAlertCallback) -> None:
+        self._owner_alert_callback = cb
 
     @property
     def uptime_seconds(self) -> float:
@@ -98,15 +112,58 @@ class WatchdogSupervisor:
 
     def _make_heartbeat_cb(self, worker: _ManagedWorker) -> HeartbeatCallback:
         def _pulse(status: str = "running", error: Optional[str] = None) -> None:
-            worker.last_heartbeat_mono = time.monotonic()
+            now = time.monotonic()
+            worker.last_heartbeat_mono = now
             worker.last_heartbeat_iso = utc_now_iso()
             worker.status = status
             if error is not None:
                 worker.last_error = error[:300]
             elif status == "running":
                 worker.last_error = None
+            if status == "degraded":
+                if worker.degraded_since_mono is None:
+                    worker.degraded_since_mono = now
+            elif status == "running":
+                worker.degraded_since_mono = None
 
         return _pulse
+
+    async def _maybe_notify_owner(self, worker: _ManagedWorker, *, recovered: bool = False) -> None:
+        """Send a concise rate-limited degradation or recovery notice to the Owner (`ADMIN_ID`)."""
+        if self._owner_alert_callback is None:
+            return
+        now = time.monotonic()
+        if recovered:
+            if not worker.alerted_degraded:
+                return
+            worker.alerted_degraded = False
+            msg = (
+                f"✅ <b>Watchdog Recovery</b>\n"
+                f"Worker <code>{html.escape(worker.name)}</code> is healthy again "
+                f"(total restarts: {worker.restart_count})."
+            )
+            try:
+                await self._owner_alert_callback(msg)
+            except Exception:
+                pass
+            return
+
+        if (now - worker.last_owner_alert_mono) < self._owner_alert_cooldown:
+            return
+        worker.last_owner_alert_mono = now
+        worker.alerted_degraded = True
+        err_line = html.escape((worker.last_error or "Stalled or repeated restarts")[:180])
+        msg = (
+            f"⚠️ <b>Watchdog Worker Alert</b>\n"
+            f"Worker: <code>{html.escape(worker.name)}</code>\n"
+            f"Status: <b>{html.escape(worker.status.upper())}</b> (restarts={worker.restart_count})\n"
+            f"Detail: <i>{err_line}</i>\n"
+            f"Auto-recovery is active."
+        )
+        try:
+            await self._owner_alert_callback(msg)
+        except Exception as exc:
+            logger.debug("Failed to deliver Owner Watchdog alert", extra={"ctx": {"error": str(exc)}})
 
     def _spawn_worker(self, worker: _ManagedWorker) -> None:
         now = time.monotonic()
@@ -182,6 +239,8 @@ class WatchdogSupervisor:
                         if exc is not None:
                             reason = f"{type(exc).__name__}: {exc}"
                 self._schedule_restart(worker, reason)
+                if worker.consecutive_failures >= 2:
+                    await self._maybe_notify_owner(worker, recovered=False)
                 continue
 
             # Worker is currently running: check heartbeat freshness
@@ -200,15 +259,23 @@ class WatchdogSupervisor:
                     pass
                 worker.task = None
                 self._schedule_restart(worker, reason)
+                await self._maybe_notify_owner(worker, recovered=False)
                 continue
 
-            # Reset exponential backoff streak once stable for >= 5 minutes
+            # Alert Owner if a worker remains continuously degraded beyond threshold
             if (
-                worker.status == "running"
-                and worker.consecutive_failures > 0
-                and (now - worker.started_at_mono) >= 300.0
+                worker.status == "degraded"
+                and worker.degraded_since_mono is not None
+                and (now - worker.degraded_since_mono) >= self._degraded_alert_threshold
             ):
-                worker.consecutive_failures = 0
+                await self._maybe_notify_owner(worker, recovered=False)
+
+            # Notify recovery & reset backoff streak once healthy
+            if worker.status == "running":
+                if worker.alerted_degraded:
+                    await self._maybe_notify_owner(worker, recovered=True)
+                if worker.consecutive_failures > 0 and (now - worker.started_at_mono) >= 300.0:
+                    worker.consecutive_failures = 0
 
         if now - self._last_persist_mono >= self._persist_interval:
             await self._persist_heartbeats()

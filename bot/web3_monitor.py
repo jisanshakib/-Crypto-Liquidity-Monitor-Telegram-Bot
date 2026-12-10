@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
 import time
 from dataclasses import dataclass
@@ -247,25 +248,43 @@ class _EndpointState:
     total_requests: int = 0
     last_error: Optional[str] = None
     last_latency_ms: float = 0.0
+    ema_latency_ms: float = 0.0
+    circuit_open_count: int = 0
 
     def is_available(self, now: float) -> bool:
         return now >= self.cooldown_until
 
+    def circuit_state(self, now: float) -> str:
+        if now < self.cooldown_until:
+            return "open"
+        if self.consecutive_failures > 0:
+            return "half_open"
+        return "closed"
+
+    def rank_score(self) -> float:
+        """Lower score is better: prioritizes fastest healthy endpoints via EMA latency."""
+        base = self.ema_latency_ms if self.ema_latency_ms > 0 else 250.0
+        # Penalize endpoints with recent failures or slow latency (>2.5s)
+        slow_penalty = 5000.0 if base > 2500.0 else 0.0
+        return base + slow_penalty + (self.consecutive_failures * 1000.0)
+
 
 class RPCFailoverPool:
-    """Manages multiple HTTP JSON-RPC endpoints per chain with automatic failover."""
+    """Multi-endpoint HTTP RPC pool with circuit breaker, latency ranking, and 429 jitter backoff."""
 
     def __init__(
         self,
         chain_key: str,
         rpc_urls: list[str],
         timeout_seconds: float = 12.0,
-        cooldown_seconds: float = 30.0,
+        cooldown_seconds: float = 35.0,
+        slow_threshold_ms: float = 4000.0,
     ) -> None:
         self.chain_key = chain_key
         self._endpoints = [_EndpointState(url=u) for u in rpc_urls if u]
         self._timeout = timeout_seconds
-        self._cooldown = cooldown_seconds
+        self._cooldown = max(30.0, float(cooldown_seconds))
+        self._slow_threshold_ms = float(slow_threshold_ms)
         self._cursor = 0
         self._req_id = 0
         self._session: Optional[Any] = None
@@ -286,33 +305,47 @@ class RPCFailoverPool:
             self._session = None
 
     def _ordered_candidates(self) -> list[_EndpointState]:
+        """Rank healthy endpoints fastest-first (EMA latency); append cooling endpoints last."""
         if not self._endpoints:
             return []
         now = time.monotonic()
-        n = len(self._endpoints)
-        rotated = [self._endpoints[(self._cursor + i) % n] for i in range(n)]
-        healthy = [ep for ep in rotated if ep.is_available(now)]
+        healthy = sorted(
+            [ep for ep in self._endpoints if ep.is_available(now)],
+            key=lambda e: e.rank_score(),
+        )
         cooling = sorted(
-            [ep for ep in rotated if not ep.is_available(now)],
+            [ep for ep in self._endpoints if not ep.is_available(now)],
             key=lambda e: e.cooldown_until,
         )
         return healthy + cooling
 
-    def _mark_failure(self, ep: _EndpointState, error_msg: str) -> None:
+    def _mark_failure(self, ep: _EndpointState, error_msg: str, *, is_rate_limit: bool = False) -> None:
         ep.failure_count += 1
         ep.consecutive_failures += 1
         ep.last_error = error_msg[:200]
-        backoff = min(self._cooldown * (2 ** min(ep.consecutive_failures - 1, 3)), 300.0)
-        ep.cooldown_until = time.monotonic() + backoff
+        # Circuit breaker: cool down failing / rate-limited endpoint 30s-60s+ with jitter
+        base = min(self._cooldown * (2 ** min(ep.consecutive_failures - 1, 2)), 120.0)
+        if is_rate_limit:
+            base = max(base, 45.0)
+        jitter = random.uniform(0.0, 8.0)
+        ep.cooldown_until = time.monotonic() + base + jitter
+        ep.circuit_open_count += 1
 
     def _mark_success(self, ep: _EndpointState, latency_ms: float) -> None:
         ep.consecutive_failures = 0
         ep.cooldown_until = 0.0
         ep.last_error = None
         ep.last_latency_ms = round(latency_ms, 1)
+        if ep.ema_latency_ms <= 0:
+            ep.ema_latency_ms = ep.last_latency_ms
+        else:
+            ep.ema_latency_ms = round(0.7 * ep.ema_latency_ms + 0.3 * ep.last_latency_ms, 1)
+        # Soft cooldown for chronically sluggish endpoints if faster peers exist
+        if ep.ema_latency_ms > self._slow_threshold_ms and len(self._endpoints) > 1:
+            ep.cooldown_until = time.monotonic() + 30.0
 
     async def rpc_call(self, method: str, params: list[Any]) -> Any:
-        """Execute a JSON-RPC method with automatic failover across all endpoints."""
+        """Execute JSON-RPC call using fastest healthy endpoint with 429 jitter backoff & failover."""
         if not self._endpoints:
             raise RPCError(f"No HTTP RPC URLs configured for chain '{self.chain_key}'", retryable=False)
         if aiohttp is None:
@@ -323,6 +356,7 @@ class RPCFailoverPool:
 
         candidates = self._ordered_candidates()
         last_error: Optional[Exception] = None
+        rate_limit_hits = 0
 
         for ep in candidates:
             self._req_id += 1
@@ -338,8 +372,11 @@ class RPCFailoverPool:
                 async with self._session.post(ep.url, json=payload) as resp:
                     latency_ms = (time.monotonic() - started) * 1000.0
                     if resp.status == 429:
-                        self._mark_failure(ep, "HTTP 429 rate limited")
+                        rate_limit_hits += 1
+                        self._mark_failure(ep, "HTTP 429 rate limited", is_rate_limit=True)
                         last_error = RPCError(f"Rate limited on {ep.url}", code=429)
+                        if rate_limit_hits < len(candidates):
+                            await asyncio.sleep(min(0.4 * rate_limit_hits, 2.0) + random.uniform(0.05, 0.25))
                         continue
                     if resp.status >= 500:
                         self._mark_failure(ep, f"HTTP {resp.status}")
@@ -360,7 +397,6 @@ class RPCFailoverPool:
                             if isinstance(err_obj, dict)
                             else str(err_obj)
                         )
-                        # Execution reverted is a deterministic contract error, not an endpoint outage
                         lowered = err_msg.lower()
                         if "revert" in lowered or "execution reverted" in lowered:
                             self._mark_success(ep, latency_ms)
@@ -373,7 +409,6 @@ class RPCFailoverPool:
                         continue
 
                     self._mark_success(ep, latency_ms)
-                    # Stick with healthy primary endpoint
                     self._cursor = self._endpoints.index(ep)
                     return data.get("result")
 
@@ -401,8 +436,11 @@ class RPCFailoverPool:
             {
                 "url": ep.url,
                 "healthy": ep.is_available(now),
+                "circuit_state": ep.circuit_state(now),
+                "cooldown_remaining_s": round(max(0.0, ep.cooldown_until - now), 1),
                 "total_requests": ep.total_requests,
                 "failure_count": ep.failure_count,
+                "ema_latency_ms": ep.ema_latency_ms,
                 "last_latency_ms": ep.last_latency_ms,
                 "last_error": ep.last_error,
             }
@@ -467,6 +505,10 @@ class Web3LiquidityMonitor:
             for key, cfg in chains.items()
         }
         self._ws_cursors: dict[str, int] = {key: 0 for key in chains}
+        self._ws_states: dict[str, list[_EndpointState]] = {
+            key: [_EndpointState(url=u) for u in cfg.ws_urls if u]
+            for key, cfg in chains.items()
+        }
         self._watchlist_events: dict[str, asyncio.Event] = {
             key: asyncio.Event() for key in chains
         }
@@ -533,6 +575,22 @@ class Web3LiquidityMonitor:
 
     def get_rpc_health(self) -> dict[str, list[dict[str, Any]]]:
         return {k: pool.get_health_summary() for k, pool in self._rpc_pools.items()}
+
+    def get_ws_health(self) -> dict[str, list[dict[str, Any]]]:
+        now = time.monotonic()
+        summary: dict[str, list[dict[str, Any]]] = {}
+        for ck, states in self._ws_states.items():
+            summary[ck] = [
+                {
+                    "url": st.url,
+                    "healthy": st.is_available(now),
+                    "circuit_state": st.circuit_state(now),
+                    "failure_count": st.failure_count,
+                    "last_error": st.last_error,
+                }
+                for st in states
+            ]
+        return summary
 
     # -------------------------------------------------------------------------
     # Low-Level EVM RPC Helpers
@@ -1486,11 +1544,13 @@ class Web3LiquidityMonitor:
         # Check native coin balance deltas concurrently on every poll pass
         await self._check_wallet_native_balances(chain, wallets, head)
 
-        min_checked = min(w.last_checked_block for w in wallets)
-        if min_checked >= head:
+        persisted_cursor = await self._db.get_chain_cursor(chain.key, "wallets")
+        min_wallet_blk = min(w.last_checked_block for w in wallets)
+        effective_cursor = max(min_wallet_blk, persisted_cursor) if persisted_cursor > 0 else min_wallet_blk
+        if effective_cursor >= head:
             return head
 
-        from_block = max(min_checked + 1, head - self._max_catchup_blocks)
+        from_block = max(effective_cursor + 1, head - self._max_catchup_blocks)
 
         # Collect union of target ERC-20 addresses across active wallets
         target_erc20_set: set[str] = set()
@@ -1542,6 +1602,10 @@ class Web3LiquidityMonitor:
         active_ids = [w.id for w in wallets if w.id is not None]
         if active_ids:
             await self._db.update_wallet_last_checked_block(active_ids, head)
+        try:
+            await self._db.set_chain_cursor(chain.key, "wallets", head)
+        except Exception:
+            pass
         return head
 
     # -------------------------------------------------------------------------
@@ -1599,148 +1663,171 @@ class Web3LiquidityMonitor:
         hours: int = 24,
         target_tokens: Optional[list[str]] = None,
         wallet_label: Optional[str] = None,
-        max_rpc_chunks: int = 40,
+        max_rpc_chunks: int = 12,
+        hard_timeout_seconds: float = 9.0,
+        special_outgoing_usd: Decimal = Decimal("100"),
     ) -> WalletWindowReport:
-        """Inspect Incoming & Outgoing transactions for a wallet over `24h`, `48h`, or `72h`.
+        """Ultra-fast count-focused 24h / 48h / 72h wallet activity summary.
 
-        Combines DB-indexed `wallet_events` (including native coin transfers) with chunked
-        on-chain `eth_getLogs` ERC-20 transfer queries, bounded safely against RPC limits.
+        1. Queries indexed PostgreSQL `wallet_events` FIRST for instant counts.
+        2. Runs bounded supplemental on-chain `eth_getLogs` strictly filtered by the
+           target wallet's padded `topic1` (OUT) and `topic2` (IN) under a hard timeout
+           (`hard_timeout_seconds`, default 9s) so reports never hang.
+        3. Deduplicates DB + on-chain events and computes exact counts including
+           `special_outgoing_gt_100_count` (outgoing transfers strictly > $100 USD).
         """
         chain = self._chains[chain_key.lower()]
         norm_wallet = normalize_address(wallet_address)
         now_ts = int(time.time())
         cutoff_ts = now_ts - max(1, int(hours)) * 3600
 
-        start_block, start_ts, latest_block, latest_ts = await self.estimate_block_for_timestamp(
-            chain.key, cutoff_ts
-        )
-
-        # Bound RPC chunk count so 72h scans on ultra-fast L2s never time out
-        max_span = max(1, chain.max_log_block_range) * max(1, int(max_rpc_chunks))
-        effective_from = start_block
-        note: Optional[str] = None
-        if latest_block - start_block > max_span:
-            effective_from = latest_block - max_span
-            note = (
-                f"On-chain ERC-20 scan capped to most recent {max_span:,} blocks "
-                f"(blocks {effective_from:,}–{latest_block:,}) to stay within RPC limits; "
-                f"all DB-indexed events for the full {hours}h window are included."
-            )
-
-        resolved_assets = await self.resolve_wallet_target_assets(
-            chain.key, target_tokens or ["ALL"]
-        )
-        assets_by_addr = {
-            a.address.lower(): a for a in resolved_assets if not a.is_native and a.address
-        }
-        erc20_addrs = [normalize_address(a) for a in assets_by_addr.keys()]
-        padded_wallet = encode_topic_address(norm_wallet)
-
-        # 1. Load DB-indexed events in parallel with on-chain chunked eth_getLogs
-        db_events_task = asyncio.create_task(
-            self._db.list_wallet_events_since(chain.key, norm_wallet, hours)
-        )
-
-        async def _safe_logs(topics: list[Any]) -> list[dict[str, Any]]:
-            if not erc20_addrs:
-                return []
-            try:
-                return await self._get_logs_adaptive(
-                    chain,
-                    effective_from,
-                    latest_block,
-                    erc20_addrs,
-                    topics,
-                    max_concurrency=4,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Window eth_getLogs scan partial failure",
-                    extra={"ctx": {"chain": chain.key, "hours": hours, "error": str(exc)}},
-                )
-                return []
-
-        db_events, in_logs, out_logs = await asyncio.gather(
-            db_events_task,
-            _safe_logs([TOPIC_TRANSFER, None, padded_wallet]),
-            _safe_logs([TOPIC_TRANSFER, padded_wallet, None]),
-        )
-
-        # Price lookup cache per token in this report
-        price_cache: dict[str, Decimal] = {}
-
-        async def _token_price(addr: Optional[str]) -> Decimal:
-            key = "NATIVE" if addr is None else addr.lower()
-            if key not in price_cache:
-                if addr is None:
-                    price_cache[key] = await self._price_engine.get_native_price_usd(chain.key)
-                else:
-                    price_cache[key] = await self._price_engine.get_quote_token_price_usd(
-                        chain.key, addr
-                    )
-            return price_cache[key]
-
-        def _interp_iso(blk_num: int) -> str:
-            span_blks = max(1, latest_block - start_block)
-            span_secs = max(0, latest_ts - start_ts)
-            ratio = max(0.0, min(1.0, (blk_num - start_block) / span_blks))
-            ts = int(start_ts + ratio * span_secs)
-            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
-
+        # 1. Instant DB-indexed events load (fast indexed Postgres lookup)
+        db_events = await self._db.list_wallet_events_since(chain.key, norm_wallet, hours)
         records: dict[tuple[str, int, str], WalletTransferRecord] = {}
-
-        # Merge DB-indexed events first
         for ev in db_events:
             key = (ev.tx_hash.lower(), int(ev.log_index), ev.direction.upper())
             records[key] = WalletTransferRecord(
                 direction=ev.direction.upper(),
                 token_symbol=ev.token_symbol,
                 token_address=ev.token_address,
-                amount=Decimal(str(ev.amount)),
-                amount_usd=Decimal(str(ev.amount_usd)),
+                amount=to_decimal(ev.amount),
+                amount_usd=to_decimal(ev.amount_usd),
                 tx_hash=ev.tx_hash.lower(),
                 counterparty=ev.counterparty,
                 block_number=ev.block_number,
                 block_timestamp=ev.block_timestamp,
             )
 
-        # Merge on-chain ERC-20 logs
-        async def _ingest_logs(logs: list[dict[str, Any]], direction: str) -> None:
-            for log in logs:
-                try:
-                    tx_hash = str(log.get("transactionHash") or "").lower()
-                    log_idx = parse_hex_int(log.get("logIndex", 0))
-                    key = (tx_hash, log_idx, direction)
-                    if key in records:
-                        continue
-                    t_addr = normalize_address(str(log.get("address") or ZERO_ADDRESS))
-                    from_a, to_a, raw_v = decode_transfer_log(log)
-                    if raw_v <= 0:
-                        continue
-                    asset = assets_by_addr.get(t_addr.lower())
-                    if asset is None:
-                        continue
-                    amt = raw_to_human(raw_v, asset.decimals)
-                    px = await _token_price(t_addr)
-                    usd = amt * px if px > 0 else Decimal("0")
-                    blk = parse_hex_int(log.get("blockNumber", 0))
-                    counterparty = from_a if direction == "IN" else to_a
-                    records[key] = WalletTransferRecord(
-                        direction=direction,
-                        token_symbol=asset.symbol,
-                        token_address=t_addr,
-                        amount=amt,
-                        amount_usd=usd,
-                        tx_hash=tx_hash,
-                        counterparty=counterparty,
-                        block_number=blk,
-                        block_timestamp=_interp_iso(blk),
-                    )
-                except Exception:
-                    continue
+        effective_from = 0
+        latest_block = 0
+        timed_out = False
+        note: Optional[str] = None
 
-        await _ingest_logs(in_logs, "IN")
-        await _ingest_logs(out_logs, "OUT")
+        async def _supplemental_onchain_scan() -> None:
+            nonlocal effective_from, latest_block, note
+            start_block, start_ts, head_blk, latest_ts = await self.estimate_block_for_timestamp(
+                chain.key, cutoff_ts
+            )
+            latest_block = head_blk
+            max_span = max(1, chain.max_log_block_range) * max(1, int(max_rpc_chunks))
+            effective_from = start_block
+            if latest_block - start_block > max_span:
+                effective_from = latest_block - max_span
+                note = (
+                    f"Indexed DB covers full {hours}h; supplemental on-chain scan capped "
+                    f"to latest {max_span:,} blocks."
+                )
+
+            resolved_assets = await self.resolve_wallet_target_assets(
+                chain.key, target_tokens or ["ALL"]
+            )
+            assets_by_addr = {
+                a.address.lower(): a for a in resolved_assets if not a.is_native and a.address
+            }
+            erc20_addrs = [normalize_address(a) for a in assets_by_addr.keys()]
+            if not erc20_addrs:
+                return
+
+            padded_wallet = encode_topic_address(norm_wallet)
+            in_logs, out_logs = await asyncio.gather(
+                self._get_logs_adaptive(
+                    chain,
+                    effective_from,
+                    latest_block,
+                    erc20_addrs,
+                    [TOPIC_TRANSFER, None, padded_wallet],
+                    max_concurrency=4,
+                ),
+                self._get_logs_adaptive(
+                    chain,
+                    effective_from,
+                    latest_block,
+                    erc20_addrs,
+                    [TOPIC_TRANSFER, padded_wallet, None],
+                    max_concurrency=4,
+                ),
+            )
+
+            price_cache: dict[str, Decimal] = {}
+
+            async def _token_price(addr: str) -> Decimal:
+                kl = addr.lower()
+                if kl not in price_cache:
+                    price_cache[kl] = await self._price_engine.get_quote_token_price_usd(
+                        chain.key, addr
+                    )
+                return price_cache[kl]
+
+            def _interp_iso(blk_num: int) -> str:
+                span_blks = max(1, latest_block - start_block)
+                span_secs = max(0, latest_ts - start_ts)
+                ratio = max(0.0, min(1.0, (blk_num - start_block) / span_blks))
+                ts = int(start_ts + ratio * span_secs)
+                return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+            async def _ingest_logs(logs: list[dict[str, Any]], direction: str) -> None:
+                for log in logs:
+                    try:
+                        tx_hash = str(log.get("transactionHash") or "").lower()
+                        log_idx = parse_hex_int(log.get("logIndex", 0))
+                        key = (tx_hash, log_idx, direction)
+                        if key in records:
+                            continue
+                        t_addr = normalize_address(str(log.get("address") or ZERO_ADDRESS))
+                        from_a, to_a, raw_v = decode_transfer_log(log)
+                        if raw_v <= 0:
+                            continue
+                        asset = assets_by_addr.get(t_addr.lower())
+                        if asset is None:
+                            continue
+                        amt = raw_to_human(raw_v, asset.decimals)
+                        px = await _token_price(t_addr)
+                        usd = amt * px if px > 0 else Decimal("0")
+                        blk = parse_hex_int(log.get("blockNumber", 0))
+                        counterparty = from_a if direction == "IN" else to_a
+                        records[key] = WalletTransferRecord(
+                            direction=direction,
+                            token_symbol=asset.symbol,
+                            token_address=t_addr,
+                            amount=amt,
+                            amount_usd=usd,
+                            tx_hash=tx_hash,
+                            counterparty=counterparty,
+                            block_number=blk,
+                            block_timestamp=_interp_iso(blk),
+                        )
+                    except Exception:
+                        continue
+
+            await _ingest_logs(in_logs, "IN")
+            await _ingest_logs(out_logs, "OUT")
+
+        # 2. Enforce strict hard timeout (default 9s) on supplemental on-chain catch-up
+        try:
+            await asyncio.wait_for(
+                _supplemental_onchain_scan(),
+                timeout=max(1.0, float(hard_timeout_seconds)),
+            )
+        except asyncio.TimeoutError:
+            timed_out = True
+            note = (
+                f"On-chain RPC timed out after {int(hard_timeout_seconds)}s — "
+                f"showing instant indexed DB counts for the last {hours}h."
+            )
+            logger.warning(
+                "Wallet window report on-chain scan timed out; returning DB counts",
+                extra={"ctx": {"chain": chain.key, "wallet": norm_wallet, "hours": hours}},
+            )
+        except Exception as exc:
+            timed_out = True
+            note = (
+                f"On-chain RPC unavailable ({str(exc)[:60]}) — "
+                f"showing indexed DB counts for the last {hours}h."
+            )
+            logger.warning(
+                "Wallet window report on-chain scan failed; returning DB counts",
+                extra={"ctx": {"chain": chain.key, "hours": hours, "error": str(exc)}},
+            )
 
         incoming: list[WalletTransferRecord] = []
         outgoing: list[WalletTransferRecord] = []
@@ -1748,6 +1835,7 @@ class Web3LiquidityMonitor:
         total_out_usd = Decimal("0")
         in_by_tok: dict[str, Decimal] = {}
         out_by_tok: dict[str, Decimal] = {}
+        special_outgoing_gt_100 = 0
 
         for rec in sorted(
             records.values(), key=lambda r: (r.block_number, r.block_timestamp), reverse=True
@@ -1762,7 +1850,11 @@ class Web3LiquidityMonitor:
                 out_by_tok[rec.token_symbol] = (
                     out_by_tok.get(rec.token_symbol, Decimal("0")) + rec.amount
                 )
+                if rec.amount_usd > special_outgoing_usd:
+                    special_outgoing_gt_100 += 1
 
+        in_cnt = len(incoming)
+        out_cnt = len(outgoing)
         return WalletWindowReport(
             chain=chain.key,
             chain_name=chain.name,
@@ -1772,6 +1864,11 @@ class Web3LiquidityMonitor:
             explorer_url=chain.explorer_url,
             from_block=effective_from,
             to_block=latest_block,
+            total_count=in_cnt + out_cnt,
+            incoming_count=in_cnt,
+            outgoing_count=out_cnt,
+            special_outgoing_gt_100_count=special_outgoing_gt_100,
+            timed_out=timed_out,
             incoming=incoming,
             outgoing=outgoing,
             total_in_usd=total_in_usd,
@@ -1784,16 +1881,25 @@ class Web3LiquidityMonitor:
     # -------------------------------------------------------------------------
     # Worker 1: WebSocket Real-Time Event Subscription Listener
     # -------------------------------------------------------------------------
-    def _next_ws_url(self, chain: ChainConfig) -> Optional[str]:
-        if not chain.ws_urls:
+    def _next_ws_endpoint(self, chain: ChainConfig) -> Optional[_EndpointState]:
+        states = self._ws_states.get(chain.key) or []
+        if not states:
             return None
-        idx = self._ws_cursors.get(chain.key, 0) % len(chain.ws_urls)
-        url = chain.ws_urls[idx]
-        self._ws_cursors[chain.key] = (idx + 1) % len(chain.ws_urls)
-        return url
+        now = time.monotonic()
+        healthy = sorted(
+            [s for s in states if s.is_available(now)],
+            key=lambda s: s.rank_score(),
+        )
+        if healthy:
+            return healthy[0]
+        return min(states, key=lambda s: s.cooldown_until)
+
+    def _next_ws_url(self, chain: ChainConfig) -> Optional[str]:
+        ep = self._next_ws_endpoint(chain)
+        return ep.url if ep is not None else None
 
     async def run_ws_listener(self, chain_key: str, heartbeat: HeartbeatCallback) -> None:
-        """Primary real-time WebSocket subscription worker for a single chain."""
+        """Primary real-time WebSocket subscription worker with per-endpoint circuit breaker."""
         chain = self._chains[chain_key.lower()]
         worker_name = f"ws_{chain.key}"
 
@@ -1809,10 +1915,8 @@ class Web3LiquidityMonitor:
         backoff = 2.0
         while True:
             heartbeat("running", None)
-            watched = await self._db.list_watched_tokens(chain=chain.key, active_only=True)
-            watched_wallets = await self._db.list_watched_wallets(chain=chain.key, active_only=True)
+            watched, watched_wallets = await self._get_active_watch_state(chain.key)
             if not watched and not watched_wallets:
-                # Idle gracefully until admin adds an active token or target wallet on this chain
                 ev = self._watchlist_events[chain.key]
                 ev.clear()
                 try:
@@ -1821,8 +1925,10 @@ class Web3LiquidityMonitor:
                     pass
                 continue
 
-            ws_url = self._next_ws_url(chain)
-            assert ws_url is not None
+            ws_ep = self._next_ws_endpoint(chain)
+            assert ws_ep is not None
+            ws_url = ws_ep.url
+            started = time.monotonic()
             try:
                 logger.info(
                     "Connecting WebSocket listener",
@@ -1842,6 +1948,16 @@ class Web3LiquidityMonitor:
                     close_timeout=5,
                     max_size=4 * 1024 * 1024,
                 ) as ws:
+                    connect_ms = (time.monotonic() - started) * 1000.0
+                    ws_ep.consecutive_failures = 0
+                    ws_ep.cooldown_until = 0.0
+                    ws_ep.last_error = None
+                    ws_ep.last_latency_ms = round(connect_ms, 1)
+                    ws_ep.ema_latency_ms = (
+                        connect_ms
+                        if ws_ep.ema_latency_ms <= 0
+                        else round(0.7 * ws_ep.ema_latency_ms + 0.3 * connect_ms, 1)
+                    )
                     backoff = 2.0
                     heartbeat("running", None)
                     await self._subscribe_and_stream(ws, chain, watched, watched_wallets, heartbeat)
@@ -1849,6 +1965,10 @@ class Web3LiquidityMonitor:
                 raise
             except Exception as exc:
                 err_str = f"WS {ws_url}: {exc}"
+                ws_ep.failure_count += 1
+                ws_ep.consecutive_failures += 1
+                ws_ep.last_error = str(exc)[:200]
+                ws_ep.cooldown_until = time.monotonic() + min(30.0 * ws_ep.consecutive_failures, 60.0) + random.uniform(0.0, 5.0)
                 heartbeat("degraded", err_str[:200])
                 logger.warning(
                     "WebSocket disconnected; rotating endpoint",
@@ -1861,7 +1981,7 @@ class Web3LiquidityMonitor:
                         }
                     },
                 )
-                await asyncio.sleep(backoff)
+                await asyncio.sleep(backoff + random.uniform(0.0, 1.0))
                 backoff = min(backoff * 2.0, 60.0)
 
     async def _subscribe_and_stream(
@@ -2195,10 +2315,14 @@ class Web3LiquidityMonitor:
                         t.last_checked_block = safe_head
 
             min_checked = min(t.last_checked_block for t in watched)
-            if min_checked >= safe_head:
+            persisted_tok_cursor = await self._db.get_chain_cursor(chain.key, "tokens")
+            effective_tok_cursor = (
+                max(min_checked, persisted_tok_cursor) if persisted_tok_cursor > 0 else min_checked
+            )
+            if effective_tok_cursor >= safe_head:
                 return
 
-            from_block = max(min_checked + 1, safe_head - self._max_catchup_blocks)
+            from_block = max(effective_tok_cursor + 1, safe_head - self._max_catchup_blocks)
             factory_addrs = [f.factory_address for f in chain.factories]
             pair_addrs = sorted({t.pair_address for t in watched if t.pair_address})
 
@@ -2243,6 +2367,10 @@ class Web3LiquidityMonitor:
             active_ids = [t.id for t in watched if t.id is not None]
             if active_ids:
                 await self._db.update_last_checked_block(active_ids, safe_head)
+            try:
+                await self._db.set_chain_cursor(chain.key, "tokens", safe_head)
+            except Exception:
+                pass
 
         async def _poll_wallets() -> None:
             if not wallets:

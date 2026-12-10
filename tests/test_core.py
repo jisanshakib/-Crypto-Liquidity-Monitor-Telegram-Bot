@@ -7,7 +7,7 @@ import os
 import ssl
 import unittest
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from unittest.mock import patch
@@ -23,6 +23,7 @@ from bot.database import (
     normalize_postgres_dsn,
     prepare_asyncpg_connection_params,
 )
+from bot.health_monitor import PeriodicHealthMonitor, format_system_health_html
 from bot.health_server import HealthServer
 from bot.models import (
     LiquidityAlert,
@@ -43,6 +44,8 @@ from bot.price_engine import (
     to_decimal,
 )
 from bot.telegram_admin import (
+    PRIORITY_CRITICAL,
+    PRIORITY_NORMAL,
     TelegramAdminBot,
     format_liquidity_alert_html,
     format_live_liquidity_summary_html,
@@ -1144,11 +1147,23 @@ class TestWalletMonitoringPriorityAndHistory(unittest.IsolatedAsyncioTestCase):
                         encode_topic_address(wallet_addr),
                         encode_topic_address(other_addr),
                     ],
-                    "data": "0x" + _encode_uint256(300 * 10**18),
+                    "data": "0x" + _encode_uint256(300 * 10**18),  # $300 -> counted in >$100
                     "transactionHash": "0x" + "7" * 64,
                     "logIndex": "0x1",
                     "blockNumber": hex(980),
-                }
+                },
+                {
+                    "address": usdt_bsc,
+                    "topics": [
+                        TOPIC_TRANSFER,
+                        encode_topic_address(wallet_addr),
+                        encode_topic_address(other_addr),
+                    ],
+                    "data": "0x" + _encode_uint256(100 * 10**18),  # Exactly $100 -> NOT >$100
+                    "transactionHash": "0x" + "8" * 64,
+                    "logIndex": "0x2",
+                    "blockNumber": hex(985),
+                },
             ]
 
         monitor.estimate_block_for_timestamp = _mock_est  # type: ignore[method-assign]
@@ -1158,16 +1173,43 @@ class TestWalletMonitoringPriorityAndHistory(unittest.IsolatedAsyncioTestCase):
             "bsc", wallet_addr, hours=48, target_tokens=["ALL"], wallet_label="Vault"
         )
         self.assertEqual(report.hours, 48)
-        self.assertEqual(len(report.incoming), 2)  # DB native BNB + on-chain USDT
-        self.assertEqual(len(report.outgoing), 1)  # on-chain USDT
-        self.assertEqual(report.total_in_usd, Decimal("1700.0"))
-        self.assertEqual(report.total_out_usd, Decimal("300.0"))
+        self.assertEqual(report.total_count, 4)
+        self.assertEqual(report.incoming_count, 2)  # DB native BNB + on-chain USDT
+        self.assertEqual(report.outgoing_count, 2)  # $300 + $100 on-chain USDT
+        self.assertEqual(report.special_outgoing_gt_100_count, 1)  # Strictly >$100 only
+        self.assertFalse(report.timed_out)
 
         html_report = format_wallet_window_report_html(report)
         self.assertIn("Last 48 Hours", html_report)
-        self.assertIn("$1,700.00", html_report)
-        self.assertIn("$300.00", html_report)
+        self.assertIn("Total Transactions:</b> <b>4</b>", html_report)
+        self.assertIn("Total Incoming:</b> <b>2</b>", html_report)
+        self.assertIn("Total Outgoing:</b> <b>2</b>", html_report)
+        self.assertIn("Special Outgoing (&gt;$100 USD):</b> <b>1</b>", html_report)
         self.assertIn("Vault", html_report)
+        # Ensure verbose transaction list clutter is removed
+        self.assertNotIn("Incoming Transactions (", html_report)
+        self.assertNotIn("Outgoing Transactions (", html_report)
+
+        # Hard timeout test: hanging RPC returns instant DB counts promptly without hanging!
+        async def _hanging_est(_c: str, _ts: int) -> tuple[int, int, int, int]:
+            await asyncio.sleep(10.0)
+            return 0, 0, 0, 0
+
+        monitor.estimate_block_for_timestamp = _hanging_est  # type: ignore[method-assign]
+        fast_report = await monitor.fetch_wallet_window_report(
+            "bsc",
+            wallet_addr,
+            hours=24,
+            target_tokens=["ALL"],
+            wallet_label="Vault",
+            hard_timeout_seconds=0.15,
+        )
+        self.assertTrue(fast_report.timed_out)
+        self.assertEqual(fast_report.total_count, 1)  # DB native BNB still returned!
+        self.assertEqual(fast_report.incoming_count, 1)
+        self.assertEqual(fast_report.outgoing_count, 0)
+        self.assertEqual(fast_report.special_outgoing_gt_100_count, 0)
+        self.assertIn("timed out", (fast_report.note or "").lower())
 
         # Verify decode_transfer_log helper directly
         frm, to, val = decode_transfer_log(
@@ -1320,6 +1362,410 @@ class TestOptimizationsAccuracyAndIsolation(unittest.IsolatedAsyncioTestCase):
         # Split [1..50] -> [1..25], [26..50] and [51..100] -> [51..75], [76..100]
         self.assertEqual(len(logs), 4)
         self.assertGreaterEqual(len(calls), 6)
+
+    def test_rpc_circuit_breaker_and_fastest_endpoint_ranking(self) -> None:
+        pool = RPCFailoverPool(
+            chain_key="bsc",
+            rpc_urls=["https://slow.rpc", "https://fast.rpc", "https://dead.rpc"],
+            cooldown_seconds=35.0,
+        )
+        slow_ep, fast_ep, dead_ep = pool._endpoints
+        pool._mark_success(slow_ep, latency_ms=850.0)
+        pool._mark_success(fast_ep, latency_ms=45.0)
+        pool._mark_failure(dead_ep, "HTTP 429 rate limited", is_rate_limit=True)
+
+        ranked = pool._ordered_candidates()
+        # Fastest healthy first, slower healthy second, open-circuit dead endpoint last
+        self.assertEqual([e.url for e in ranked], ["https://fast.rpc", "https://slow.rpc", "https://dead.rpc"])
+        summary = {item["url"]: item for item in pool.get_health_summary()}
+        self.assertEqual(summary["https://fast.rpc"]["circuit_state"], "closed")
+        self.assertEqual(summary["https://dead.rpc"]["circuit_state"], "open")
+        self.assertGreater(summary["https://dead.rpc"]["cooldown_remaining_s"], 30.0)
+
+    async def test_chain_cursors_db_retention_and_count_sql_helpers(self) -> None:
+        db = InMemoryDatabase()
+        await db.set_chain_cursor("bsc", "tokens", 5000)
+        await db.set_chain_cursor("bsc", "tokens", 4500)  # monotonic GREATEST semantics
+        self.assertEqual(await db.get_chain_cursor("bsc", "tokens"), 5000)
+
+        now = datetime.now(timezone.utc)
+        old_ts = (now - timedelta(days=12)).isoformat()
+        mid_ts = (now - timedelta(hours=60)).isoformat()  # Inside 72h window!
+        fresh_ts = now.isoformat()
+
+        await db.claim_wallet_event_if_new(
+            WalletEvent(
+                event_key="old_1",
+                tx_hash="0x" + "1" * 64,
+                log_index=0,
+                chain="bsc",
+                wallet_address="0x3333333333333333333333333333333333333333",
+                direction="OUT",
+                token_symbol="USDT",
+                amount=500.0,
+                amount_usd=500.0,
+                block_number=10,
+                block_timestamp=old_ts,
+            )
+        )
+        await db.claim_wallet_event_if_new(
+            WalletEvent(
+                event_key="mid_1",
+                tx_hash="0x" + "2" * 64,
+                log_index=0,
+                chain="bsc",
+                wallet_address="0x3333333333333333333333333333333333333333",
+                direction="OUT",
+                token_symbol="USDT",
+                amount=250.0,
+                amount_usd=250.0,
+                block_number=20,
+                block_timestamp=mid_ts,
+            )
+        )
+        await db.claim_wallet_event_if_new(
+            WalletEvent(
+                event_key="fresh_1",
+                tx_hash="0x" + "3" * 64,
+                log_index=0,
+                chain="bsc",
+                wallet_address="0x3333333333333333333333333333333333333333",
+                direction="IN",
+                token_symbol="USDT",
+                amount=50.0,
+                amount_usd=50.0,
+                block_number=30,
+                block_timestamp=fresh_ts,
+            )
+        )
+
+        # Even if retention_days=1 is requested, floor of 4 days protects the 72h window!
+        _, del_wal = await db.prune_old_events(retention_days=1)
+        self.assertEqual(del_wal, 1)  # Only 12-day-old row deleted; 60h row preserved!
+
+        counts = await db.get_wallet_window_counts(
+            "bsc", "0x3333333333333333333333333333333333333333", hours=72
+        )
+        self.assertEqual(counts["total_count"], 2)
+        self.assertEqual(counts["incoming_count"], 1)
+        self.assertEqual(counts["outgoing_count"], 1)
+        self.assertEqual(counts["special_outgoing_gt_100_count"], 1)
+
+    async def test_priority_alert_queue_ordering_and_watchdog_owner_alerts(self) -> None:
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=1001,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=1001)
+        owner_notices: list[str] = []
+
+        async def _capture_owner_alert(msg: str) -> bool:
+            owner_notices.append(msg)
+            return True
+
+        watchdog = WatchdogSupervisor(
+            db=db,
+            check_interval_seconds=0.05,
+            default_heartbeat_timeout_seconds=0.12,
+            base_backoff_seconds=0.05,
+            max_backoff_seconds=0.1,
+            owner_alert_callback=_capture_owner_alert,
+            owner_alert_cooldown_seconds=60.0,
+        )
+
+        attempts = 0
+
+        async def _stalling_then_healthy(hb: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                await asyncio.sleep(10.0)  # triggers stall -> Owner alert
+            while True:
+                hb("running", None)
+                await asyncio.sleep(0.03)
+
+        watchdog.register_worker("ws_bsc", _stalling_then_healthy, heartbeat_timeout_seconds=0.1)
+        await watchdog.start()
+        try:
+            await asyncio.sleep(0.45)
+        finally:
+            await watchdog.stop_all()
+
+        # Owner received degradation alert and recovery alert (rate-limited, no spam)
+        self.assertTrue(any("Watchdog Worker Alert" in m and "ws_bsc" in m for m in owner_notices))
+        self.assertTrue(any("Watchdog Recovery" in m and "ws_bsc" in m for m in owner_notices))
+
+        # Verify Priority Alert Queue delivers PRIORITY_CRITICAL ahead of PRIORITY_NORMAL
+        price_engine = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=settings.chains, db=db, price_engine=price_engine, alert_callback=_noop
+        )
+        bot = TelegramAdminBot(settings=settings, db=db, monitor=monitor, watchdog=watchdog)
+
+        delivered_order: list[str] = []
+
+        class _FakeBot:
+            async def send_message(self, *, chat_id: int, text: str, **_kw: Any) -> None:
+                delivered_order.append(text)
+
+        class _FakeApp:
+            bot = _FakeBot()
+
+        bot._app = _FakeApp()
+        bot.enqueue_priority_broadcast(
+            priority=PRIORITY_NORMAL,
+            recipients=[(1001, False)],
+            html_body="NORMAL_ALERT",
+            log_event="test",
+            log_ctx={},
+        )
+        bot.enqueue_priority_broadcast(
+            priority=PRIORITY_CRITICAL,
+            recipients=[(1001, False)],
+            html_body="CRITICAL_PRIORITY_OUTGOING",
+            log_event="test",
+            log_ctx={},
+        )
+
+        worker = asyncio.create_task(bot._run_alert_queue_worker())
+        await asyncio.wait_for(bot._alert_queue.join(), timeout=2.0)
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+
+        self.assertEqual(delivered_order, ["CRITICAL_PRIORITY_OUTGOING", "NORMAL_ALERT"])
+
+
+class TestPeriodicHealthCheckSystem(unittest.IsolatedAsyncioTestCase):
+    async def test_per_chain_isolation_zero_false_alarms_and_recovery_alert(self) -> None:
+        chains = {k: v for k, v in build_default_chains().items() if k in ("bsc", "base", "ethereum")}
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=1001)
+        # Active token on bsc and base; ethereum stays idle (0 active tokens/wallets)
+        await db.upsert_watched_token(
+            WatchedToken(
+                chain="bsc",
+                token_address="0x1111111111111111111111111111111111111111",
+                symbol="BSC1",
+                name="BSC One",
+                is_active=True,
+                last_checked_block=5000,
+            )
+        )
+        await db.upsert_watched_token(
+            WatchedToken(
+                chain="base",
+                token_address="0x2222222222222222222222222222222222222222",
+                symbol="BASE1",
+                name="Base One",
+                is_active=True,
+                last_checked_block=9000,
+            )
+        )
+        await db.set_chain_cursor("bsc", "tokens", 5000)
+        await db.set_chain_cursor("base", "tokens", 9000)
+
+        watchdog = WatchdogSupervisor(db=db)
+        owner_alerts: list[str] = []
+
+        async def _capture_owner(msg: str) -> bool:
+            owner_alerts.append(msg)
+            return True
+
+        rpc_state = {
+            "bsc": [{"url": "https://bsc1", "healthy": True, "ema_latency_ms": 60.0}],
+            "base": [{"url": "https://base1", "healthy": True, "ema_latency_ms": 45.0}],
+            "ethereum": [{"url": "https://eth1", "healthy": True, "ema_latency_ms": 80.0}],
+        }
+        ws_state = {
+            "bsc": [{"url": "wss://bsc1", "healthy": True}],
+            "base": [{"url": "wss://base1", "healthy": True}],
+            "ethereum": [{"url": "wss://eth1", "healthy": True}],
+        }
+
+        hm = PeriodicHealthMonitor(
+            chains=chains,
+            db=db,
+            watchdog=watchdog,
+            rpc_health_fn=lambda: rpc_state,
+            ws_health_fn=lambda: ws_state,
+            alert_telemetry_fn=lambda: {
+                "queue_depth": 0,
+                "total_delivered": 12,
+                "total_failed": 0,
+                "rate_limit_hits": 1,
+                "consecutive_failures": 0,
+            },
+            owner_alert_callback=_capture_owner,
+            consecutive_failure_threshold=2,
+            alert_cooldown_seconds=300.0,
+        )
+
+        # 1. All healthy: bsc & base healthy, ethereum idle (no false alarms!)
+        snap1 = await hm.run_check_once(evaluate_alerts=True)
+        self.assertEqual(snap1.overall_status, "healthy")
+        self.assertEqual(snap1.chains["bsc"].status, "healthy")
+        self.assertEqual(snap1.chains["base"].status, "healthy")
+        self.assertEqual(snap1.chains["ethereum"].status, "idle")
+        self.assertEqual(len(owner_alerts), 0)
+
+        # 2. Simulate brief 1-cycle outage on bsc only -> base stays healthy, NO Owner alert yet
+        rpc_state["bsc"] = [{"url": "https://bsc1", "healthy": False, "ema_latency_ms": 0.0}]
+        snap2 = await hm.run_check_once(evaluate_alerts=True)
+        self.assertEqual(snap2.chains["bsc"].status, "down")
+        self.assertEqual(snap2.chains["base"].status, "healthy")  # isolated!
+        self.assertEqual(snap2.overall_status, "critical")
+        self.assertEqual(len(owner_alerts), 0)  # zero false alarm on single transient check!
+
+        # 3. 2nd consecutive failed check -> triggers concise Owner degradation alert
+        await hm.run_check_once(evaluate_alerts=True)
+        self.assertEqual(len(owner_alerts), 1)
+        self.assertIn("chain:bsc", owner_alerts[0])
+
+        # 4. 3rd check still down within cooldown -> no duplicate spam
+        await hm.run_check_once(evaluate_alerts=True)
+        self.assertEqual(len(owner_alerts), 1)
+
+        # 5. bsc recovers -> sends clean recovery notification!
+        rpc_state["bsc"] = [{"url": "https://bsc1", "healthy": True, "ema_latency_ms": 55.0}]
+        snap_rec = await hm.run_check_once(evaluate_alerts=True)
+        self.assertEqual(snap_rec.overall_status, "healthy")
+        self.assertEqual(len(owner_alerts), 2)
+        self.assertIn("Health Restored", owner_alerts[1])
+        self.assertIn("chain:bsc", owner_alerts[1])
+
+        # Verify Telegram HTML summary & HTTP /health cached JSON payload
+        html_view = format_system_health_html(snap_rec)
+        self.assertIn("System Health &amp; Diagnostics", html_view)
+        self.assertIn("Last Check:", html_view)
+        self.assertIn("#5,000", html_view)
+        self.assertIn("55ms", html_view)
+
+        hs = HealthServer(host="127.0.0.1", port=8080, watchdog=watchdog, db=db, health_monitor=hm)
+        http_payload = await hs.build_health_payload()
+        self.assertEqual(http_payload["status"], "ok")
+        self.assertIn("uptime_sec", http_payload)
+        self.assertIn("db", http_payload)
+        self.assertTrue(http_payload["db"]["ok"])
+        self.assertTrue(http_payload["database_ok"])
+        self.assertIn("checked_at", http_payload)
+        self.assertIn("chains", http_payload)
+        self.assertIn("alerts", http_payload)
+        self.assertIn("workers", http_payload)
+        self.assertEqual(http_payload["alerts"]["total_delivered"], 12)
+
+    async def test_health_server_non_blocking_under_50ms_and_supports_get_head_routes(self) -> None:
+        import bot.health_server as hs_module
+
+        db = InMemoryDatabase()
+
+        async def _blocking_db(*_a: Any, **_k: Any) -> Any:
+            await asyncio.sleep(10.0)
+            return []
+
+        db.ping = _blocking_db  # type: ignore[method-assign]
+        db.list_watched_tokens = _blocking_db  # type: ignore[method-assign]
+        watchdog = WatchdogSupervisor(db=db)
+        hm = PeriodicHealthMonitor(
+            chains={"bsc": build_default_chains()["bsc"]},
+            db=db,
+            watchdog=watchdog,
+            per_probe_timeout_seconds=0.2,
+            cycle_timeout_seconds=0.4,
+        )
+        hs = HealthServer(host="0.0.0.0", port=10000, watchdog=watchdog, db=db, health_monitor=hm)
+
+        # Cold-start ping must NOT block on DB or RPC and must complete well under 50ms
+        t0 = asyncio.get_running_loop().time()
+        payload = await hs.build_health_payload()
+        elapsed_ms = (asyncio.get_running_loop().time() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0)
+        self.assertEqual(payload["status"], "ok")
+        self.assertIn("uptime_sec", payload)
+        self.assertIn("db", payload)
+        self.assertIn("workers", payload)
+
+        # Clean up any triggered background refresh task
+        if hs._bg_refresh_task is not None:
+            hs._bg_refresh_task.cancel()
+            try:
+                await hs._bg_refresh_task
+            except asyncio.CancelledError:
+                pass
+
+        # Verify GET and HEAD routes are registered for /, /health, and /healthz
+        registered_routes: list[tuple[str, str]] = []
+
+        class _FakeRouter:
+            def add_route(self, method: str, path: str, handler: Any) -> None:
+                registered_routes.append((method, path))
+
+        class _FakeApp:
+            def __init__(self) -> None:
+                self.router = _FakeRouter()
+
+        class _FakeWeb:
+            Application = _FakeApp
+
+            @staticmethod
+            def Response(**kwargs: Any) -> dict[str, Any]:
+                return kwargs
+
+            @staticmethod
+            def json_response(data: Any, **kwargs: Any) -> dict[str, Any]:
+                return {"data": data, **kwargs}
+
+        with patch.object(hs_module, "web", _FakeWeb):
+            hs.create_web_app()
+
+        for expected in [
+            ("GET", "/"),
+            ("HEAD", "/"),
+            ("GET", "/health"),
+            ("HEAD", "/health"),
+            ("GET", "/healthz"),
+            ("HEAD", "/healthz"),
+        ]:
+            self.assertIn(expected, registered_routes)
+
+    async def test_health_check_strict_timeout_protection_never_hangs(self) -> None:
+        chains = {"bsc": build_default_chains()["bsc"]}
+        db = InMemoryDatabase()
+
+        async def _hanging_ping() -> bool:
+            await asyncio.sleep(10.0)
+            return True
+
+        db.ping = _hanging_ping  # type: ignore[method-assign]
+        watchdog = WatchdogSupervisor(db=db)
+        hm = PeriodicHealthMonitor(
+            chains=chains,
+            db=db,
+            watchdog=watchdog,
+            rpc_health_fn=lambda: {"bsc": [{"url": "https://bsc1", "healthy": True, "ema_latency_ms": 40.0}]},
+            ws_health_fn=lambda: {"bsc": [{"url": "wss://bsc1", "healthy": True}]},
+            per_probe_timeout_seconds=0.15,
+            cycle_timeout_seconds=0.5,
+        )
+
+        started = asyncio.get_running_loop().time()
+        snap = await hm.run_check_once(evaluate_alerts=False)
+        elapsed = asyncio.get_running_loop().time() - started
+
+        # Must finish promptly well under 1s despite 10s hanging DB ping!
+        self.assertLess(elapsed, 0.8)
+        self.assertFalse(snap.database.ok)
+        self.assertIn("timed out", (snap.database.error or "").lower())
+        self.assertEqual(snap.overall_status, "critical")
+        # Chain probe still succeeded cleanly in isolation
+        self.assertEqual(snap.chains["bsc"].rpc_healthy, 1)
 
 
 if __name__ == "__main__":

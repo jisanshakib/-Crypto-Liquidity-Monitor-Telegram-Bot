@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import ssl
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -325,7 +326,7 @@ class PostgresDatabase:
             except Exception as exc:
                 last_exc = exc
                 if attempt < self._max_retries and _is_transient_pg_error(exc):
-                    backoff = min(0.5 * (2 ** (attempt - 1)), 5.0)
+                    backoff = min(0.5 * (2 ** (attempt - 1)), 5.0) + random.uniform(0.0, 0.25)
                     logger.warning(
                         "Transient PostgreSQL error; retrying",
                         extra={
@@ -1059,6 +1060,175 @@ class PostgresDatabase:
         )
         return [_record_to_wallet_event(r) for r in (rows or [])]
 
+    async def get_wallet_window_counts(
+        self,
+        chain: str,
+        wallet_address: str,
+        hours: int,
+        *,
+        special_outgoing_min_usd: float = 100.0,
+    ) -> dict[str, int]:
+        """Single indexed SQL aggregation returning exact 24h/48h/72h counts in milliseconds."""
+        cutoff = utc_now() - timedelta(hours=max(1, int(hours)))
+        sql = """
+            SELECT
+                COUNT(*) AS total_count,
+                COUNT(*) FILTER (WHERE direction = 'IN') AS incoming_count,
+                COUNT(*) FILTER (WHERE direction = 'OUT') AS outgoing_count,
+                COUNT(*) FILTER (
+                    WHERE direction = 'OUT' AND amount_usd > $4
+                ) AS special_outgoing_gt_100_count
+            FROM public.wallet_events
+            WHERE chain = $1
+              AND LOWER(wallet_address) = LOWER($2)
+              AND block_timestamp >= $3
+        """
+        row = await self._run_with_retry(
+            "get_wallet_window_counts",
+            lambda c: c.fetchrow(
+                sql,
+                chain.lower(),
+                wallet_address,
+                cutoff,
+                float(special_outgoing_min_usd),
+            ),
+        )
+        if row is None:
+            return {
+                "total_count": 0,
+                "incoming_count": 0,
+                "outgoing_count": 0,
+                "special_outgoing_gt_100_count": 0,
+            }
+        return {
+            "total_count": int(row["total_count"] or 0),
+            "incoming_count": int(row["incoming_count"] or 0),
+            "outgoing_count": int(row["outgoing_count"] or 0),
+            "special_outgoing_gt_100_count": int(row["special_outgoing_gt_100_count"] or 0),
+        }
+
+    # -------------------------------------------------------------------------
+    # chain_cursors (Smart Persistent Block Checkpoints)
+    # -------------------------------------------------------------------------
+    async def get_chain_cursor(self, chain: str, watcher_type: str) -> int:
+        sql = """
+            SELECT last_block
+            FROM public.chain_cursors
+            WHERE chain = $1 AND watcher_type = $2
+        """
+        try:
+            val = await self._run_with_retry(
+                "get_chain_cursor",
+                lambda c: c.fetchval(sql, chain.lower(), watcher_type.lower()),
+            )
+            return int(val or 0)
+        except Exception:
+            return 0
+
+    async def set_chain_cursor(self, chain: str, watcher_type: str, block_number: int) -> None:
+        sql = """
+            INSERT INTO public.chain_cursors (chain, watcher_type, last_block, updated_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (chain, watcher_type) DO UPDATE SET
+                last_block = GREATEST(public.chain_cursors.last_block, EXCLUDED.last_block),
+                updated_at = NOW()
+        """
+        await self._run_with_retry(
+            "set_chain_cursor",
+            lambda c: c.execute(sql, chain.lower(), watcher_type.lower(), int(block_number)),
+        )
+
+    async def list_chain_cursors(self) -> dict[tuple[str, str], int]:
+        sql = "SELECT chain, watcher_type, last_block FROM public.chain_cursors ORDER BY chain ASC"
+        try:
+            rows = await self._run_with_retry("list_chain_cursors", lambda c: c.fetch(sql))
+        except Exception:
+            return {}
+        return {
+            (str(r["chain"]).lower(), str(r["watcher_type"]).lower()): int(r["last_block"] or 0)
+            for r in (rows or [])
+        }
+
+    async def list_chain_cursor_details(self) -> dict[tuple[str, str], dict[str, Any]]:
+        """Return persisted block cursors with their `updated_at` timestamps for freshness checks."""
+        sql = """
+            SELECT chain, watcher_type, last_block, updated_at
+            FROM public.chain_cursors
+            ORDER BY chain ASC
+        """
+        try:
+            rows = await self._run_with_retry("list_chain_cursor_details", lambda c: c.fetch(sql))
+        except Exception:
+            return {}
+        return {
+            (str(r["chain"]).lower(), str(r["watcher_type"]).lower()): {
+                "last_block": int(r["last_block"] or 0),
+                "updated_at": _to_iso_str(r.get("updated_at")),
+            }
+            for r in (rows or [])
+        }
+
+    # -------------------------------------------------------------------------
+    # Periodic DB Retention / Cleanup (Always retains >72h for reports)
+    # -------------------------------------------------------------------------
+    async def prune_old_events(self, retention_days: int = 10) -> tuple[int, int]:
+        """Delete expired rows from `processed_events` and `wallet_events`.
+
+        Enforces a minimum floor of 4 days (>72h) so 24h/48h/72h reports are never affected.
+        Returns `(deleted_processed_events, deleted_wallet_events)`.
+        """
+        effective_days = max(4, int(retention_days))
+        cutoff = utc_now() - timedelta(days=effective_days)
+
+        async def _delete_pair(conn: Any) -> tuple[int, int]:
+            p_res = await conn.execute(
+                "DELETE FROM public.processed_events WHERE created_at < $1", cutoff
+            )
+            w_res = await conn.execute(
+                "DELETE FROM public.wallet_events WHERE block_timestamp < $1", cutoff
+            )
+
+            def _parse_deleted(status: str) -> int:
+                parts = str(status or "").split()
+                return int(parts[-1]) if parts and parts[-1].isdigit() else 0
+
+            return _parse_deleted(p_res), _parse_deleted(w_res)
+
+        deleted_processed, deleted_wallet = await self._run_with_retry(
+            "prune_old_events", _delete_pair
+        )
+        logger.info(
+            "Database retention cleanup completed",
+            extra={
+                "ctx": {
+                    "retention_days": effective_days,
+                    "deleted_processed_events": deleted_processed,
+                    "deleted_wallet_events": deleted_wallet,
+                }
+            },
+        )
+        return deleted_processed, deleted_wallet
+
+    def get_pool_status(self) -> dict[str, Any]:
+        """Expose lightweight asyncpg connection pool telemetry for Admin diagnostics."""
+        if self._pool is None:
+            return {
+                "connected": False,
+                "size": 0,
+                "idle": 0,
+                "min_size": self._min_size,
+                "max_size": self._max_size,
+            }
+        get_size = getattr(self._pool, "get_size", None)
+        get_idle = getattr(self._pool, "get_idle_size", None)
+        return {
+            "connected": not getattr(self._pool, "_closed", False),
+            "size": int(get_size()) if callable(get_size) else 0,
+            "idle": int(get_idle()) if callable(get_idle) else 0,
+            "min_size": self._min_size,
+            "max_size": self._max_size,
+        }
+
 
 # Backward-compatible alias
 SupabaseDatabase = PostgresDatabase
@@ -1087,6 +1257,8 @@ class InMemoryDatabase:
         self._wallets: dict[int, WatchedWallet] = {}
         self._next_wallet_id = 1
         self._wallet_events: dict[str, WalletEvent] = {}
+        self._cursors: dict[tuple[str, str], int] = {}
+        self._cursor_updated_at: dict[tuple[str, str], str] = {}
 
     async def connect(self) -> None:
         return None
@@ -1361,3 +1533,71 @@ class InMemoryDatabase:
                 matched.append(ev)
         matched.sort(key=lambda e: e.block_timestamp, reverse=True)
         return matched
+
+    async def get_wallet_window_counts(
+        self,
+        chain: str,
+        wallet_address: str,
+        hours: int,
+        *,
+        special_outgoing_min_usd: float = 100.0,
+    ) -> dict[str, int]:
+        events = await self.list_wallet_events_since(chain, wallet_address, hours)
+        inc = sum(1 for e in events if e.direction.upper() == "IN")
+        out = sum(1 for e in events if e.direction.upper() == "OUT")
+        special = sum(
+            1
+            for e in events
+            if e.direction.upper() == "OUT" and float(e.amount_usd) > float(special_outgoing_min_usd)
+        )
+        return {
+            "total_count": inc + out,
+            "incoming_count": inc,
+            "outgoing_count": out,
+            "special_outgoing_gt_100_count": special,
+        }
+
+    async def get_chain_cursor(self, chain: str, watcher_type: str) -> int:
+        return int(self._cursors.get((chain.lower(), watcher_type.lower()), 0))
+
+    async def set_chain_cursor(self, chain: str, watcher_type: str, block_number: int) -> None:
+        key = (chain.lower(), watcher_type.lower())
+        self._cursors[key] = max(self._cursors.get(key, 0), int(block_number))
+        self._cursor_updated_at[key] = utc_now().isoformat()
+
+    async def list_chain_cursors(self) -> dict[tuple[str, str], int]:
+        return dict(self._cursors)
+
+    async def list_chain_cursor_details(self) -> dict[tuple[str, str], dict[str, Any]]:
+        return {
+            key: {
+                "last_block": blk,
+                "updated_at": self._cursor_updated_at.get(key),
+            }
+            for key, blk in self._cursors.items()
+        }
+
+    async def prune_old_events(self, retention_days: int = 10) -> tuple[int, int]:
+        effective_days = max(4, int(retention_days))
+        cutoff = utc_now() - timedelta(days=effective_days)
+
+        old_proc = [
+            k
+            for k, ev in self._events.items()
+            if ev.created_at and _parse_iso_datetime(ev.created_at) < cutoff
+        ]
+        for k in old_proc:
+            self._events.pop(k, None)
+
+        old_wal = [
+            k
+            for k, ev in self._wallet_events.items()
+            if _parse_iso_datetime(ev.block_timestamp) < cutoff
+        ]
+        for k in old_wal:
+            self._wallet_events.pop(k, None)
+
+        return len(old_proc), len(old_wal)
+
+    def get_pool_status(self) -> dict[str, Any]:
+        return {"connected": True, "size": 1, "idle": 1, "min_size": 1, "max_size": 1}

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import html
+import itertools
 import logging
+import random
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Optional
 
 from bot.config import Settings
+from bot.health_monitor import format_system_health_html
 from bot.models import (
     BotConfig,
     DiscoveredPair,
@@ -21,6 +24,7 @@ from bot.models import (
     WalletWindowReport,
     WatchedToken,
     WatchedWallet,
+    utc_now_iso,
 )
 from bot.price_engine import to_decimal
 from bot.watchdog import HeartbeatCallback, WatchdogSupervisor
@@ -72,6 +76,11 @@ BROADCAST_CONCURRENCY = 15
 BROADCAST_BATCH_SIZE = 20
 BROADCAST_PACING_SECONDS = 0.04
 SYNC_BROADCAST_THRESHOLD = 25
+
+# Alert Delivery Priority Tiers (lower integer = higher delivery priority)
+PRIORITY_CRITICAL = 1  # Priority Outgoing Alerts & Owner Watchdog Alerts
+PRIORITY_HIGH = 2      # High-value Liquidity / Target Inflow (>= $1,000 USD)
+PRIORITY_NORMAL = 3    # Standard Alerts / Background status notices
 
 
 # =============================================================================
@@ -329,75 +338,45 @@ def format_priority_outgoing_alert_html(alert: WalletAlert) -> str:
     return "\n".join(lines)
 
 
-def format_wallet_window_report_html(report: WalletWindowReport, max_items: int = 10) -> str:
-    """Render a clean 24h / 48h / 72h Incoming & Outgoing Transaction Report."""
+def format_wallet_window_report_html(report: WalletWindowReport) -> str:
+    """Render an ultra-clean, count-only 24h / 48h / 72h Target Wallet Activity Summary."""
     title_addr = (
         f"{esc(report.wallet_label)} (<code>{esc(short_addr(report.wallet_address))}</code>)"
         if report.wallet_label
         else f"<code>{esc(short_addr(report.wallet_address))}</code>"
     )
+    total_cnt = report.total_count if report.total_count else (len(report.incoming) + len(report.outgoing))
+    in_cnt = report.incoming_count if (report.incoming_count or not report.incoming) else len(report.incoming)
+    out_cnt = report.outgoing_count if (report.outgoing_count or not report.outgoing) else len(report.outgoing)
+    special_cnt = report.special_outgoing_gt_100_count
 
-    def _fmt_token_totals(totals: dict[str, Decimal]) -> str:
-        if not totals:
-            return "<i>None</i>"
-        parts = [f"<code>{fmt_token_qty(qty)} {esc(sym)}</code>" for sym, qty in sorted(totals.items())]
-        return ", ".join(parts[:6])
-
-    def _fmt_tx_line(rec: Any, prefix: str) -> str:
-        ts_str = rec.block_timestamp[5:16].replace("T", " ") if len(rec.block_timestamp) >= 16 else ""
-        usd_part = f" ({fmt_usd(rec.amount_usd)})" if rec.amount_usd > 0 else ""
-        tx_is_real = rec.tx_hash.startswith("0x") and len(rec.tx_hash) == 66
-        link = (
-            f'<a href="{esc(report.explorer_url)}/tx/{esc(rec.tx_hash)}">Tx</a>'
-            if tx_is_real
-            else f"#{rec.block_number}"
+    wallet_link = f'<a href="{esc(report.explorer_url)}/address/{esc(report.wallet_address)}">Explorer</a>'
+    status_line = (
+        f"⚠️ <i>{esc(report.note)}</i>"
+        if report.timed_out and report.note
+        else (
+            f"ℹ️ <i>{esc(report.note)}</i>"
+            if report.note
+            else f"🧱 <i>Blocks {report.from_block:,} → {report.to_block:,}</i>"
+            if report.to_block > 0
+            else "⚡ <i>Indexed DB Summary</i>"
         )
-        return (
-            f"  {prefix} <b>{fmt_token_qty(rec.amount)} {esc(rec.token_symbol)}</b>{usd_part} "
-            f"· <code>{esc(ts_str)}</code> · {link}"
-        )
+    )
 
     lines = [
-        f"📊 <b>Wallet Activity — Last {report.hours} Hours</b>  ·  <b>{esc(report.chain_name)}</b>",
+        f"📊 <b>Wallet Summary — Last {report.hours} Hours</b>  ·  <b>{esc(report.chain_name)}</b>",
         "━━━━━━━━━━━━━━━━━━",
-        f"🎯 <b>Wallet:</b> {title_addr}",
+        f"🎯 <b>Wallet:</b> {title_addr} ({wallet_link})",
         f"📄 <code>{esc(report.wallet_address)}</code>",
-        f"🧱 <b>Blocks:</b> <code>{report.from_block:,}</code> → <code>{report.to_block:,}</code>",
         "",
-        "<b>📈 Window Summary:</b>",
-        f"📥 <b>Incoming ({len(report.incoming)}):</b> <b>{fmt_usd(report.total_in_usd)}</b>",
-        f"   └ {_fmt_token_totals(report.in_totals_by_token)}",
-        f"📤 <b>Outgoing ({len(report.outgoing)}):</b> <b>{fmt_usd(report.total_out_usd)}</b>",
-        f"   └ {_fmt_token_totals(report.out_totals_by_token)}",
-        "",
-        f"<b>📥 Incoming Transactions ({len(report.incoming)}):</b>",
+        f"🔢 <b>Total Transactions:</b> <b>{total_cnt:,}</b>",
+        f"📥 <b>Total Incoming:</b> <b>{in_cnt:,}</b>",
+        f"📤 <b>Total Outgoing:</b> <b>{out_cnt:,}</b>",
+        f"🔥 <b>Special Outgoing (&gt;$100 USD):</b> <b>{special_cnt:,}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        status_line,
     ]
-    if not report.incoming:
-        lines.append("  <i>No incoming transfers in this window.</i>")
-    else:
-        for rec in report.incoming[:max_items]:
-            lines.append(_fmt_tx_line(rec, "•"))
-        if len(report.incoming) > max_items:
-            lines.append(f"  <i>…and {len(report.incoming) - max_items} more incoming tx(s)</i>")
-
-    lines.append("")
-    lines.append(f"<b>📤 Outgoing Transactions ({len(report.outgoing)}):</b>")
-    if not report.outgoing:
-        lines.append("  <i>No outgoing transfers in this window.</i>")
-    else:
-        for rec in report.outgoing[:max_items]:
-            lines.append(_fmt_tx_line(rec, "•"))
-        if len(report.outgoing) > max_items:
-            lines.append(f"  <i>…and {len(report.outgoing) - max_items} more outgoing tx(s)</i>")
-
-    if report.note:
-        lines.append("")
-        lines.append(f"ℹ️ <i>{esc(report.note)}</i>")
-
-    rendered = "\n".join(lines)
-    if len(rendered) > 3950:
-        rendered = rendered[:3920] + "\n<i>…(output truncated to Telegram limit)</i>"
-    return rendered
+    return "\n".join(lines)
 
 
 def _is_permanent_delivery_error(exc: Exception) -> bool:
@@ -451,17 +430,48 @@ class TelegramAdminBot:
         db: Any,
         monitor: Web3LiquidityMonitor,
         watchdog: WatchdogSupervisor,
+        health_monitor: Optional[Any] = None,
     ) -> None:
         self._settings = settings
         self._db = db
         self._monitor = monitor
         self._watchdog = watchdog
+        self._health_monitor = health_monitor
         self._app: Optional[Any] = None
         self._flows: dict[int, _AdminFlowState] = {}
         self._last_quick_checks: dict[int, tuple[str, str]] = {}
         self._delegated_admin_ids: set[int] = set()
         self._broadcast_tasks: set[asyncio.Task[Any]] = set()
         self._broadcast_sem = asyncio.Semaphore(BROADCAST_CONCURRENCY)
+        # Priority delivery queue ensuring Priority Outgoing & high-value alerts go first
+        self._alert_queue: asyncio.PriorityQueue[tuple[int, int, dict[str, Any]]] = (
+            asyncio.PriorityQueue()
+        )
+        self._alert_seq = itertools.count()
+        self._queue_worker_task: Optional[asyncio.Task[Any]] = None
+
+        # Delivery health telemetry counters
+        self._alerts_delivered: int = 0
+        self._alerts_failed: int = 0
+        self._rate_limit_hits: int = 0
+        self._consecutive_delivery_failures: int = 0
+        self._last_delivery_at: Optional[str] = None
+        self._last_delivery_error: Optional[str] = None
+
+    def set_health_monitor(self, health_monitor: Any) -> None:
+        self._health_monitor = health_monitor
+
+    def get_delivery_telemetry(self) -> dict[str, Any]:
+        """Expose live alert queue depth and delivery/rate-limit telemetry for health checks."""
+        return {
+            "queue_depth": self._alert_queue.qsize(),
+            "total_delivered": self._alerts_delivered,
+            "total_failed": self._alerts_failed,
+            "rate_limit_hits": self._rate_limit_hits,
+            "consecutive_failures": self._consecutive_delivery_failures,
+            "last_delivery_at": self._last_delivery_at,
+            "last_error": self._last_delivery_error,
+        }
 
     # -------------------------------------------------------------------------
     # Role Hierarchy: Owner (ADMIN_ID) > Delegated Admin (bot_admins) > User
@@ -530,10 +540,15 @@ class TelegramAdminBot:
                     )
                     if is_user_dm and BROADCAST_PACING_SECONDS > 0:
                         await asyncio.sleep(BROADCAST_PACING_SECONDS)
+                    self._alerts_delivered += 1
+                    self._consecutive_delivery_failures = 0
+                    self._last_delivery_at = utc_now_iso()
+                    self._last_delivery_error = None
                     return True
                 except RetryAfter as exc:
+                    self._rate_limit_hits += 1
                     wait_s = float(getattr(exc, "retry_after", 2.0))
-                    await asyncio.sleep(min(wait_s, 15.0))
+                    await asyncio.sleep(min(wait_s, 15.0) + random.uniform(0.1, 0.5))
                 except Exception as exc:
                     if _is_permanent_delivery_error(exc):
                         if is_user_dm:
@@ -546,18 +561,24 @@ class TelegramAdminBot:
                                 extra={"ctx": {"chat_id": chat_id, "reason": str(exc)[:120]}},
                             )
                         else:
+                            self._alerts_failed += 1
+                            self._last_delivery_error = str(exc)[:150]
                             logger.error(
                                 "Alert destination chat rejected message",
                                 extra={"ctx": {"chat_id": chat_id, "error": str(exc)[:150]}},
                             )
                         return False
                     if attempt >= 3:
+                        self._alerts_failed += 1
+                        self._consecutive_delivery_failures += 1
+                        self._last_delivery_error = str(exc)[:150]
                         logger.warning(
                             "Alert delivery failed after retries",
                             extra={"ctx": {"chat_id": chat_id, "error": str(exc)[:150]}},
                         )
                         return False
-                    await asyncio.sleep(1.0 * attempt)
+                    backoff = min(1.0 * (2 ** (attempt - 1)), 6.0) + random.uniform(0.1, 0.4)
+                    await asyncio.sleep(backoff)
         return False
 
     async def _deliver_chunked_broadcast(
@@ -589,16 +610,70 @@ class TelegramAdminBot:
         )
         return delivered
 
+    async def _run_alert_queue_worker(self) -> None:
+        """Process queued background alert broadcasts strictly in priority order."""
+        try:
+            while True:
+                _priority, _seq, item = await self._alert_queue.get()
+                try:
+                    await self._deliver_chunked_broadcast(
+                        item["recipients"],
+                        item["html_body"],
+                        log_event=item["log_event"],
+                        log_ctx=item["log_ctx"],
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Priority alert queue delivery error (isolated)",
+                        extra={"ctx": {"error": str(exc)[:160]}},
+                    )
+                finally:
+                    self._alert_queue.task_done()
+        except asyncio.CancelledError:
+            pass
+
+    def enqueue_priority_broadcast(
+        self,
+        *,
+        priority: int,
+        recipients: list[tuple[int, bool]],
+        html_body: str,
+        log_event: str,
+        log_ctx: dict[str, Any],
+    ) -> None:
+        """Enqueue a broadcast job into the priority delivery queue."""
+        self._alert_queue.put_nowait(
+            (
+                int(priority),
+                next(self._alert_seq),
+                {
+                    "recipients": recipients,
+                    "html_body": html_body,
+                    "log_event": log_event,
+                    "log_ctx": log_ctx,
+                },
+            )
+        )
+
+    async def send_owner_alert(self, html_body: str) -> bool:
+        """Send a high-priority operational/Watchdog alert directly to the Owner (`ADMIN_ID`)."""
+        if self._app is None:
+            return False
+        return await self._send_single_message(
+            int(self._settings.admin_id), html_body, is_user_dm=False
+        )
+
     async def _dispatch_broadcast(
         self,
         recipients: list[tuple[int, bool]],
         html_body: str,
         *,
+        priority: int = PRIORITY_NORMAL,
         task_name: str,
         log_event: str,
         log_ctx: dict[str, Any],
     ) -> bool:
-        """Send synchronously for small lists or offload large DM fan-outs to an isolated task."""
+        """Deliver immediately for small lists or queue remaining DMs by priority for large lists."""
         if not recipients:
             return False
         if len(recipients) <= SYNC_BROADCAST_THRESHOLD:
@@ -612,14 +687,23 @@ class TelegramAdminBot:
         primary_ok = await self._send_single_message(
             primary_recipient[0], html_body, is_user_dm=primary_recipient[1]
         )
-        task = asyncio.create_task(
-            self._deliver_chunked_broadcast(
-                remaining, html_body, log_event=log_event, log_ctx=log_ctx
-            ),
-            name=task_name,
-        )
-        self._broadcast_tasks.add(task)
-        task.add_done_callback(self._broadcast_tasks.discard)
+        if self._queue_worker_task is not None and not self._queue_worker_task.done():
+            self.enqueue_priority_broadcast(
+                priority=priority,
+                recipients=remaining,
+                html_body=html_body,
+                log_event=log_event,
+                log_ctx=log_ctx,
+            )
+        else:
+            task = asyncio.create_task(
+                self._deliver_chunked_broadcast(
+                    remaining, html_body, log_event=log_event, log_ctx=log_ctx
+                ),
+                name=task_name,
+            )
+            self._broadcast_tasks.add(task)
+            task.add_done_callback(self._broadcast_tasks.discard)
         return primary_ok or bool(remaining)
 
     async def _build_broadcast_recipients(
@@ -664,9 +748,11 @@ class TelegramAdminBot:
 
         recipients = await self._build_broadcast_recipients(include_all_admins=False)
         html_body = format_liquidity_alert_html(alert)
+        prio = PRIORITY_HIGH if alert.added_usd >= Decimal("1000") else PRIORITY_NORMAL
         return await self._dispatch_broadcast(
             recipients,
             html_body,
+            priority=prio,
             task_name=f"broadcast:{alert.chain}:{alert.token_symbol}",
             log_event="Liquidity alert broadcast completed",
             log_ctx={
@@ -691,9 +777,15 @@ class TelegramAdminBot:
             if alert.is_priority_outgoing
             else format_wallet_inflow_alert_html(alert)
         )
+        prio = (
+            PRIORITY_CRITICAL
+            if alert.is_priority_outgoing
+            else (PRIORITY_HIGH if alert.amount_usd >= Decimal("1000") else PRIORITY_NORMAL)
+        )
         return await self._dispatch_broadcast(
             recipients,
             html_body,
+            priority=prio,
             task_name=f"wallet_broadcast:{alert.chain}:{alert.direction}:{alert.token_symbol}",
             log_event="Wallet alert broadcast completed",
             log_ctx={
@@ -737,6 +829,9 @@ class TelegramAdminBot:
             allowed_updates=["message", "callback_query"],
             drop_pending_updates=True,
         )
+        self._queue_worker_task = asyncio.create_task(
+            self._run_alert_queue_worker(), name="priority_alert_queue_worker"
+        )
         logger.info("Telegram bot polling started")
         heartbeat("running", None)
 
@@ -747,6 +842,13 @@ class TelegramAdminBot:
                 heartbeat("running", None)
                 await asyncio.sleep(15.0)
         finally:
+            if self._queue_worker_task is not None and not self._queue_worker_task.done():
+                self._queue_worker_task.cancel()
+                try:
+                    await self._queue_worker_task
+                except asyncio.CancelledError:
+                    pass
+                self._queue_worker_task = None
             if self._broadcast_tasks:
                 for task in list(self._broadcast_tasks):
                     task.cancel()
@@ -1380,27 +1482,74 @@ class TelegramAdminBot:
         return text, InlineKeyboardMarkup(rows)
 
     async def _build_health_view(self) -> tuple[str, Any]:
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🔄 Refresh Diagnostics", callback_data="menu:health"),
+                    InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home"),
+                ]
+            ]
+        )
+        if self._health_monitor is not None:
+            snap = await self._health_monitor.run_check_once(evaluate_alerts=False)
+            return format_system_health_html(snap), kb
+
         tel = self._watchdog.get_telemetry()
         db_ok = await self._db.ping()
         active_users, total_users = await self._db.count_bot_users()
+        cursors = await self._db.list_chain_cursors()
+        pool_info = (
+            self._db.get_pool_status()
+            if hasattr(self._db, "get_pool_status")
+            else {"connected": db_ok, "size": 0, "max_size": 0}
+        )
+        rpc_health = self._monitor.get_rpc_health()
+        ws_health = self._monitor.get_ws_health() if hasattr(self._monitor, "get_ws_health") else {}
+
         status_badge = (
             "🟢 HEALTHY" if (tel["overall_status"] == "healthy" and db_ok) else "🟡 DEGRADED"
         )
         uptime_min = round(tel["uptime_seconds"] / 60.0, 1)
+        pool_str = f"{pool_info.get('size', 0)}/{pool_info.get('max_size', 0)} conns"
 
         lines = [
-            "🩺 <b>System Health & Watchdog Telemetry</b>",
+            "🩺 <b>Admin Health & Diagnostics Snapshot</b>",
             "",
-            f"📡 <b>Overall:</b> {status_badge}",
-            f"⏱️ <b>Uptime:</b> {uptime_min} min ({int(tel['uptime_seconds'])}s)",
-            f"🗄️ <b>Postgres DB:</b> {'🟢 Connected' if db_ok else '🔴 Unreachable'}",
+            f"📡 <b>Overall:</b> {status_badge}  ·  ⏱️ <b>Uptime:</b> {uptime_min} min",
+            f"🗄️ <b>Postgres DB:</b> {'🟢 Connected' if db_ok else '🔴 Unreachable'} ({pool_str})",
             f"👥 <b>DM Subscribers:</b> {active_users} active / {total_users} total",
+            f"📬 <b>Alert Queue Pending:</b> {self._alert_queue.qsize()}",
             "",
-            "<b>Supervised Workers:</b>",
+            "<b>⛓️ Chains, Endpoints & Block Cursors:</b>",
         ]
+        for ck, chain in self._settings.chains.items():
+            rpc_eps = rpc_health.get(ck, [])
+            rpc_ok = sum(1 for e in rpc_eps if e.get("healthy"))
+            rpc_cool = len(rpc_eps) - rpc_ok
+            latencies = [e["ema_latency_ms"] for e in rpc_eps if e.get("healthy") and e.get("ema_latency_ms", 0) > 0]
+            fast_ms = f"{min(latencies):.0f}ms" if latencies else "—"
+
+            ws_eps = ws_health.get(ck, [])
+            ws_ok = sum(1 for e in ws_eps if e.get("healthy"))
+            ws_cool = len(ws_eps) - ws_ok
+
+            tok_blk = cursors.get((ck, "tokens"), 0)
+            wal_blk = cursors.get((ck, "wallets"), 0)
+            latest_cursor = max(tok_blk, wal_blk)
+            blk_str = f"#{latest_cursor:,}" if latest_cursor > 0 else "idle"
+
+            lines.append(
+                f"• <b>{esc(chain.name)}</b>: RPC {rpc_ok}/{len(rpc_eps)} ok"
+                f"{f' ({rpc_cool} cool)' if rpc_cool else ''} [{fast_ms}] · "
+                f"WS {ws_ok}/{len(ws_eps)} ok{f' ({ws_cool} cool)' if ws_cool else ''} · "
+                f"Blk <code>{blk_str}</code>"
+            )
+
+        lines.append("")
+        lines.append("<b>🤖 Supervised Workers:</b>")
         for name, info in sorted(tel["workers"].items()):
             icon = "🟢" if info["healthy"] else "🔴"
-            err = f" · <i>{esc(info['last_error'][:50])}</i>" if info["last_error"] else ""
+            err = f" · <i>{esc(info['last_error'][:45])}</i>" if info["last_error"] else ""
             lines.append(
                 f"{icon} <code>{esc(name)}</code>: {esc(info['status'])} "
                 f"(hb {info['heartbeat_age_seconds']}s, restarts={info['restart_count']}){err}"
@@ -1409,7 +1558,7 @@ class TelegramAdminBot:
         kb = InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("🔄 Refresh Health", callback_data="menu:health"),
+                    InlineKeyboardButton("🔄 Refresh Diagnostics", callback_data="menu:health"),
                     InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home"),
                 ]
             ]
@@ -1839,7 +1988,7 @@ class TelegramAdminBot:
                     return
                 await self._safe_edit(
                     query,
-                    f"⏳ Querying last <b>{hours} hours</b> of Incoming & Outgoing transfers for "
+                    f"⏳ Fetching <b>{hours}h</b> summary for "
                     f"<code>{esc(short_addr(w.wallet_address))}</code>…",
                 )
                 report = await self._monitor.fetch_wallet_window_report(

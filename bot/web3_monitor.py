@@ -344,7 +344,13 @@ class RPCFailoverPool:
         if ep.ema_latency_ms > self._slow_threshold_ms and len(self._endpoints) > 1:
             ep.cooldown_until = time.monotonic() + 30.0
 
-    async def rpc_call(self, method: str, params: list[Any]) -> Any:
+    async def rpc_call(
+        self,
+        method: str,
+        params: list[Any],
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> Any:
         """Execute JSON-RPC call using fastest healthy endpoint with 429 jitter backoff & failover."""
         if not self._endpoints:
             raise RPCError(f"No HTTP RPC URLs configured for chain '{self.chain_key}'", retryable=False)
@@ -353,6 +359,11 @@ class RPCFailoverPool:
         if self._session is None or self._session.closed:
             await self.start()
         assert self._session is not None
+
+        eff_timeout = float(timeout_seconds) if timeout_seconds is not None else self._timeout
+        req_timeout = (
+            aiohttp.ClientTimeout(total=eff_timeout) if timeout_seconds is not None else None
+        )
 
         candidates = self._ordered_candidates()
         last_error: Optional[Exception] = None
@@ -369,7 +380,10 @@ class RPCFailoverPool:
             ep.total_requests += 1
             started = time.monotonic()
             try:
-                async with self._session.post(ep.url, json=payload) as resp:
+                post_kwargs: dict[str, Any] = {"json": payload}
+                if req_timeout is not None:
+                    post_kwargs["timeout"] = req_timeout
+                async with self._session.post(ep.url, **post_kwargs) as resp:
                     latency_ms = (time.monotonic() - started) * 1000.0
                     if resp.status == 429:
                         rate_limit_hits += 1
@@ -401,8 +415,23 @@ class RPCFailoverPool:
                         if "revert" in lowered or "execution reverted" in lowered:
                             self._mark_success(ep, latency_ms)
                             raise RPCError(err_msg, code=err_code, retryable=False)
-                        if "range" in lowered or "limit" in lowered or "too many" in lowered:
-                            raise RPCError(err_msg, code=err_code, retryable=True)
+                        if method == "eth_getLogs" and any(
+                            k in lowered
+                            for k in (
+                                "range",
+                                "limit",
+                                "too many",
+                                "exceed",
+                                "maximum",
+                                "max block",
+                                "more than",
+                                "response size",
+                                "block interval",
+                                "log response",
+                            )
+                        ):
+                            # Propagate immediately so _fetch_log_chunk_recursive splits the block span
+                            raise RPCError(err_msg, code=err_code, retryable=False)
 
                         self._mark_failure(ep, f"RPC {err_code}: {err_msg}")
                         last_error = RPCError(err_msg, code=err_code)
@@ -416,6 +445,15 @@ class RPCFailoverPool:
                 if not exc.retryable:
                     raise
                 last_error = exc
+                continue
+            except asyncio.TimeoutError:
+                err_msg = f"HTTP timeout ({eff_timeout:.1f}s) on {ep.url}"
+                self._mark_failure(ep, err_msg)
+                last_error = RPCError(err_msg)
+                logger.debug(
+                    "RPC endpoint timed out; failing over",
+                    extra={"ctx": {"chain": self.chain_key, "url": ep.url, "timeout_s": eff_timeout}},
+                )
                 continue
             except Exception as exc:
                 self._mark_failure(ep, str(exc))
@@ -524,6 +562,9 @@ class Web3LiquidityMonitor:
         )
         self._block_ts_cache: TTLCache[tuple[str, int], int] = TTLCache(
             max_size=2000, ttl_seconds=3600.0
+        )
+        self._window_backfill_cache: TTLCache[tuple[str, str, str], tuple[int, int]] = TTLCache(
+            max_size=500, ttl_seconds=300.0
         )
         self._active_watch_cache: TTLCache[
             str, tuple[list[WatchedToken], list[WatchedWallet]]
@@ -1724,16 +1765,35 @@ class Web3LiquidityMonitor:
     # -------------------------------------------------------------------------
     # 24h / 48h / 72h Incoming & Outgoing Transaction Inspector
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _safe_window_chunk_size(chain: ChainConfig) -> int:
+        """Choose a safe per-chain `eth_getLogs` block span that avoids hard timeouts on public RPCs.
+
+        - Ethereum / slow chains (>=10s/block): 1,000 blocks (24h ~8 chunks, 48h ~15, 72h ~22)
+        - Medium chains (BSC / Base / Polygon): 1,500–2,000 blocks
+        - Fast L2s (Arbitrum): 2,500–5,000 blocks
+        """
+        if chain.key == "ethereum" or chain.block_time_seconds >= 10.0:
+            return min(1_000, max(chain.max_log_block_range, 1_000))
+        if chain.block_time_seconds >= 1.5:
+            return min(2_000, max(chain.max_log_block_range, 1_500))
+        return min(5_000, max(chain.max_log_block_range, 2_500))
+
     async def estimate_block_for_timestamp(
         self, chain_key: str, target_timestamp: int
     ) -> tuple[int, int, int, int]:
-        """Locate the approximate start block for `target_timestamp` via binary search.
+        """Locate the approximate start block for `target_timestamp` via fast bounded binary search.
 
         Returns `(start_block, start_ts, latest_block, latest_ts)`.
         """
         chain = self._chains[chain_key.lower()]
-        latest_block = await self.get_latest_block(chain.key)
-        latest_ts = await self.get_block_timestamp(chain.key, latest_block)
+        latest_block = await asyncio.wait_for(self.get_latest_block(chain.key), timeout=3.0)
+        try:
+            latest_ts = await asyncio.wait_for(
+                self.get_block_timestamp(chain.key, latest_block), timeout=2.5
+            )
+        except Exception:
+            latest_ts = int(time.time())
 
         if target_timestamp >= latest_ts or latest_block <= 1:
             return latest_block, latest_ts, latest_block, latest_ts
@@ -1741,17 +1801,19 @@ class Web3LiquidityMonitor:
         seconds_back = max(1, latest_ts - target_timestamp)
         est_blocks = int(seconds_back / max(0.25, chain.block_time_seconds))
         guess = max(1, latest_block - est_blocks)
-        lo = max(1, latest_block - int(est_blocks * 2.2) - 100)
+        lo = max(1, latest_block - int(est_blocks * 2.0) - 100)
         hi = latest_block
 
         best_block = guess
         best_ts = target_timestamp
 
-        # Up to 6 lightweight binary search probes to refine start block accurately
-        for _ in range(6):
+        # Up to 3 fast timeout-bounded probes (converges within minutes without burning report budget)
+        for _ in range(3):
             mid = max(1, min(hi, guess))
             try:
-                mid_ts = await self.get_block_timestamp(chain.key, mid)
+                mid_ts = await asyncio.wait_for(
+                    self.get_block_timestamp(chain.key, mid), timeout=2.5
+                )
             except Exception:
                 break
             best_block, best_ts = mid, mid_ts
@@ -1777,26 +1839,35 @@ class Web3LiquidityMonitor:
         target_tokens: Optional[list[str]] = None,
         wallet_label: Optional[str] = None,
         max_rpc_chunks: Optional[int] = None,
-        hard_timeout_seconds: float = 9.5,
+        hard_timeout_seconds: Optional[float] = None,
         special_outgoing_usd: Decimal = Decimal("100"),
         max_scan_blocks: int = 1_200_000,
     ) -> WalletWindowReport:
-        """Ultra-fast, accurate count-focused 24h / 48h / 72h wallet activity summary.
+        """Fast, HT-resilient count-focused 24h / 48h / 72h wallet activity summary.
 
         1. Strictly resolves the wallet's `target_tokens` filter (or all tracked tokens only when
            `target_tokens` is `None` or explicitly contains `"ALL"`).
-        2. Queries indexed PostgreSQL `wallet_events` FIRST with `block_timestamp >= cutoff_utc`
+        2. Queries indexed PostgreSQL `wallet_events` FIRST with `block_timestamp >= now - hours`
            and strict target-token filtering for instant counts.
-        3. Runs supplemental on-chain `eth_getLogs` spanning the true estimated block range for
-           `hours` (24h / 48h / 72h) filtered strictly by target ERC-20 contracts and padded
-           `topic1` (OUT) / `topic2` (IN), under a strict hard timeout so reports never hang.
-        4. Filters every on-chain event strictly by `est_ts >= cutoff_ts` and target token,
-           deduplicates DB + on-chain events, and computes exact counts including
-           `special_outgoing_gt_100_count` (outgoing transfers strictly > $100 USD).
+        3. Runs safe, small-chunk supplemental on-chain `eth_getLogs` across only the uncovered
+           portion of the true `[start_block, latest_block]` window (24h / 48h / 72h) with short
+           per-request timeouts (`3.5s`), bounded concurrency, and progressive chunk ingestion.
+        4. Persists all discovered historical events into PostgreSQL `wallet_events` (even if an
+           overall timeout occurs partway through) so subsequent 48h and 72h queries are instant
+           and accurate without hitting `HT`.
         """
         chain = self._chains[chain_key.lower()]
         norm_wallet = normalize_address(wallet_address)
         eff_hours = max(1, int(hours))
+        if hard_timeout_seconds is not None:
+            eff_hard_timeout = max(0.05, float(hard_timeout_seconds))
+        elif eff_hours <= 24:
+            eff_hard_timeout = 9.5
+        elif eff_hours <= 48:
+            eff_hard_timeout = 14.0
+        else:
+            eff_hard_timeout = 18.0
+
         now_ts = int(time.time())
         cutoff_ts = now_ts - eff_hours * 3600
 
@@ -1842,10 +1913,18 @@ class Web3LiquidityMonitor:
         effective_from = 0
         latest_block = 0
         timed_out = False
+        had_partial_chunk_errors = False
         note: Optional[str] = None
+        backfill_events: dict[str, WalletEvent] = {}
+        backfill_cache_key = (
+            chain.key,
+            norm_wallet.lower(),
+            ",".join(sorted(assets_by_addr.keys())),
+        )
+        prev_cov = self._window_backfill_cache.get(backfill_cache_key)
 
         async def _supplemental_onchain_scan() -> None:
-            nonlocal effective_from, latest_block, note
+            nonlocal effective_from, latest_block, note, had_partial_chunk_errors
             start_block, start_ts, head_blk, latest_ts = await self.estimate_block_for_timestamp(
                 chain.key, cutoff_ts
             )
@@ -1857,7 +1936,7 @@ class Web3LiquidityMonitor:
             if max_rpc_chunks is not None:
                 safety_cap = min(
                     safety_cap,
-                    max(chain.max_log_block_range, 5_000) * max(1, int(max_rpc_chunks)),
+                    max(chain.max_log_block_range, 1_000) * max(1, int(max_rpc_chunks)),
                 )
             if latest_block - start_block > safety_cap:
                 effective_from = latest_block - safety_cap
@@ -1870,36 +1949,22 @@ class Web3LiquidityMonitor:
             if not erc20_addrs:
                 return
 
-            # Single-wallet filtered eth_getLogs returns small payloads: use larger chunks
-            # (with automatic recursive midpoint splitting if an RPC enforces a smaller range)
-            total_span = max(1, latest_block - effective_from + 1)
-            window_chunk_size = max(
-                chain.max_log_block_range,
-                min(10_000, max(5_000, (total_span + 17) // 18)),
-            )
+            # Compute only uncovered sub-ranges if a recent scan already backfilled part of this window
+            scan_ranges: list[tuple[int, int]] = []
+            if prev_cov is not None:
+                cov_from, cov_to = prev_cov
+                if effective_from < cov_from:
+                    scan_ranges.append((effective_from, min(latest_block, cov_from)))
+                if latest_block > cov_to:
+                    scan_ranges.append((max(effective_from, cov_to + 1), latest_block))
+            else:
+                scan_ranges.append((effective_from, latest_block))
 
+            if not scan_ranges:
+                return
+
+            window_chunk_size = self._safe_window_chunk_size(chain)
             padded_wallet = encode_topic_address(norm_wallet)
-            in_logs, out_logs = await asyncio.gather(
-                self._get_logs_adaptive(
-                    chain,
-                    effective_from,
-                    latest_block,
-                    erc20_addrs,
-                    [TOPIC_TRANSFER, None, padded_wallet],
-                    max_concurrency=6,
-                    chunk_size_override=window_chunk_size,
-                ),
-                self._get_logs_adaptive(
-                    chain,
-                    effective_from,
-                    latest_block,
-                    erc20_addrs,
-                    [TOPIC_TRANSFER, padded_wallet, None],
-                    max_concurrency=6,
-                    chunk_size_override=window_chunk_size,
-                ),
-            )
-
             price_cache: dict[str, Decimal] = {}
 
             async def _token_price(addr: str) -> Decimal:
@@ -1941,6 +2006,7 @@ class Web3LiquidityMonitor:
                         px = await _token_price(t_addr)
                         usd = amt * px if px > 0 else Decimal("0")
                         counterparty = from_a if direction == "IN" else to_a
+                        ts_iso = datetime.fromtimestamp(est_ts, tz=timezone.utc).isoformat()
                         records[key] = WalletTransferRecord(
                             direction=direction,
                             token_symbol=asset.symbol,
@@ -1950,29 +2016,106 @@ class Web3LiquidityMonitor:
                             tx_hash=tx_hash,
                             counterparty=counterparty,
                             block_number=blk,
-                            block_timestamp=datetime.fromtimestamp(est_ts, tz=timezone.utc).isoformat(),
+                            block_timestamp=ts_iso,
+                        )
+                        event_key = f"{tx_hash}:{log_idx}:{norm_wallet.lower()}:{direction}"
+                        backfill_events[event_key] = WalletEvent(
+                            event_key=event_key,
+                            tx_hash=tx_hash,
+                            log_index=log_idx,
+                            chain=chain.key,
+                            wallet_address=norm_wallet,
+                            direction=direction,
+                            counterparty=counterparty,
+                            token_symbol=asset.symbol,
+                            token_address=t_addr,
+                            amount=float(amt),
+                            amount_usd=float(usd),
+                            block_number=blk,
+                            block_timestamp=ts_iso,
+                            alert_sent=True,
+                            is_priority_outgoing=False,
                         )
                     except Exception:
                         continue
 
-            await _ingest_logs(in_logs, "IN")
-            await _ingest_logs(out_logs, "OUT")
+            async def _on_in_chunk(chunk_logs: list[dict[str, Any]]) -> None:
+                await _ingest_logs(chunk_logs, "IN")
 
-        # 2. Enforce strict hard timeout (default 9.5s) on supplemental on-chain catch-up
+            async def _on_out_chunk(chunk_logs: list[dict[str, Any]]) -> None:
+                await _ingest_logs(chunk_logs, "OUT")
+
+            for scan_from, scan_to in scan_ranges:
+                if scan_from > scan_to:
+                    continue
+                in_res, out_res = await asyncio.gather(
+                    self._get_logs_adaptive(
+                        chain,
+                        scan_from,
+                        scan_to,
+                        erc20_addrs,
+                        [TOPIC_TRANSFER, None, padded_wallet],
+                        max_concurrency=2,
+                        chunk_size_override=window_chunk_size,
+                        per_request_timeout=3.5,
+                        on_chunk=_on_in_chunk,
+                        partial_ok=True,
+                    ),
+                    self._get_logs_adaptive(
+                        chain,
+                        scan_from,
+                        scan_to,
+                        erc20_addrs,
+                        [TOPIC_TRANSFER, padded_wallet, None],
+                        max_concurrency=2,
+                        chunk_size_override=window_chunk_size,
+                        per_request_timeout=3.5,
+                        on_chunk=_on_out_chunk,
+                        partial_ok=True,
+                    ),
+                    return_exceptions=True,
+                )
+                if isinstance(in_res, Exception):
+                    had_partial_chunk_errors = True
+                    logger.warning(
+                        "Wallet window incoming eth_getLogs error",
+                        extra={"ctx": {"chain": chain.key, "hours": eff_hours, "error": str(in_res)}},
+                    )
+                else:
+                    # Also ingest returned list (idempotent; handles test mocks that ignore on_chunk)
+                    await _ingest_logs(in_res, "IN")
+
+                if isinstance(out_res, Exception):
+                    had_partial_chunk_errors = True
+                    logger.warning(
+                        "Wallet window outgoing eth_getLogs error",
+                        extra={"ctx": {"chain": chain.key, "hours": eff_hours, "error": str(out_res)}},
+                    )
+                else:
+                    await _ingest_logs(out_res, "OUT")
+
+        # 2. Enforce strict hard timeout on supplemental on-chain catch-up; always persist discovered events
         try:
             await asyncio.wait_for(
                 _supplemental_onchain_scan(),
-                timeout=max(1.0, float(hard_timeout_seconds)),
+                timeout=eff_hard_timeout,
             )
         except asyncio.TimeoutError:
             timed_out = True
             note = (
-                f"On-chain RPC timed out after {int(hard_timeout_seconds)}s — "
-                f"showing instant indexed DB counts for the last {eff_hours}h."
+                f"On-chain RPC timed out after {eff_hard_timeout:.0f}s — "
+                f"showing indexed DB + partial scanned counts for the last {eff_hours}h."
             )
             logger.warning(
-                "Wallet window report on-chain scan timed out; returning DB counts",
-                extra={"ctx": {"chain": chain.key, "wallet": norm_wallet, "hours": eff_hours}},
+                "Wallet window report on-chain scan timed out; returning DB + partial counts",
+                extra={
+                    "ctx": {
+                        "chain": chain.key,
+                        "wallet": norm_wallet,
+                        "hours": eff_hours,
+                        "backfilled": len(backfill_events),
+                    }
+                },
             )
         except Exception as exc:
             timed_out = True
@@ -1984,6 +2127,29 @@ class Web3LiquidityMonitor:
                 "Wallet window report on-chain scan failed; returning DB counts",
                 extra={"ctx": {"chain": chain.key, "hours": eff_hours, "error": str(exc)}},
             )
+        finally:
+            # Persist all discovered historical events into wallet_events so future 24h/48h/72h queries are instant
+            if backfill_events:
+                try:
+                    if hasattr(self._db, "bulk_upsert_wallet_events"):
+                        await self._db.bulk_upsert_wallet_events(list(backfill_events.values()))
+                    else:
+                        for ev in backfill_events.values():
+                            await self._db.claim_wallet_event_if_new(ev)
+                except Exception as exc:
+                    logger.debug(
+                        "Failed to backfill wallet_events to DB",
+                        extra={"ctx": {"chain": chain.key, "error": str(exc)}},
+                    )
+
+        # Update recent backfill coverage cache ONLY if the scan completed cleanly
+        if not timed_out and not had_partial_chunk_errors and effective_from > 0 and latest_block > 0:
+            if prev_cov is not None:
+                merged_from = min(prev_cov[0], effective_from)
+                merged_to = max(prev_cov[1], latest_block)
+            else:
+                merged_from, merged_to = effective_from, latest_block
+            self._window_backfill_cache.set(backfill_cache_key, (merged_from, merged_to))
 
         incoming: list[WalletTransferRecord] = []
         outgoing: list[WalletTransferRecord] = []
@@ -2024,6 +2190,7 @@ class Web3LiquidityMonitor:
                     "incoming_count": in_cnt,
                     "outgoing_count": out_cnt,
                     "special_outgoing_gt_100_count": special_outgoing_gt_100,
+                    "backfilled_events": len(backfill_events),
                     "timed_out": timed_out,
                 }
             },
@@ -2290,8 +2457,12 @@ class Web3LiquidityMonitor:
         addresses: list[str],
         topics: list[Any],
         sem: asyncio.Semaphore,
+        *,
+        per_request_timeout: Optional[float] = None,
+        max_split_depth: int = 5,
+        _depth: int = 0,
     ) -> list[dict[str, Any]]:
-        """Fetch a single block range with automatic midpoint splitting on RPC range/limit errors."""
+        """Fetch a single block range with midpoint splitting on RPC range/limit OR timeout (`HT`) errors."""
         pool = self._rpc_pools[chain.key]
         log_filter = {
             "fromBlock": hex(start_blk),
@@ -2301,12 +2472,29 @@ class Web3LiquidityMonitor:
         }
         try:
             async with sem:
-                chunk_logs = await pool.rpc_call("eth_getLogs", [log_filter])
+                if per_request_timeout is not None:
+                    try:
+                        chunk_logs = await asyncio.wait_for(
+                            pool.rpc_call(
+                                "eth_getLogs",
+                                [log_filter],
+                                timeout_seconds=per_request_timeout,
+                            ),
+                            timeout=per_request_timeout + 1.0,
+                        )
+                    except TypeError:
+                        # Fallback for test mocks whose rpc_call signature omits `timeout_seconds`
+                        chunk_logs = await asyncio.wait_for(
+                            pool.rpc_call("eth_getLogs", [log_filter]),
+                            timeout=per_request_timeout,
+                        )
+                else:
+                    chunk_logs = await pool.rpc_call("eth_getLogs", [log_filter])
             return chunk_logs if isinstance(chunk_logs, list) else []
-        except RPCError as exc:
-            msg = str(exc).lower()
+        except (RPCError, asyncio.TimeoutError) as exc:
+            msg = "timeout" if isinstance(exc, asyncio.TimeoutError) else str(exc).lower()
             span = end_blk - start_blk
-            if span >= 10 and any(
+            is_range_err = any(
                 k in msg
                 for k in (
                     "range",
@@ -2318,16 +2506,51 @@ class Web3LiquidityMonitor:
                     "more than",
                     "response size",
                     "block interval",
+                    "log response",
                 )
-            ):
+            )
+            is_timeout_err = isinstance(exc, asyncio.TimeoutError) or any(
+                k in msg
+                for k in ("timeout", "timed out", "deadline", "too large", "aborted", "hard timeout")
+            )
+            min_span = 10 if is_range_err else 50
+            if _depth < max_split_depth and span >= min_span and (is_range_err or is_timeout_err):
                 mid = start_blk + (span // 2)
                 logger.warning(
-                    "Splitting eth_getLogs block range due to RPC limit",
-                    extra={"ctx": {"chain": chain.key, "span": span, "mid": mid}},
+                    "Splitting eth_getLogs block range due to RPC limit/timeout",
+                    extra={
+                        "ctx": {
+                            "chain": chain.key,
+                            "span": span,
+                            "mid": mid,
+                            "depth": _depth + 1,
+                            "reason": "timeout" if is_timeout_err else "range_limit",
+                        }
+                    },
                 )
                 left, right = await asyncio.gather(
-                    self._fetch_log_chunk_recursive(chain, start_blk, mid, addresses, topics, sem),
-                    self._fetch_log_chunk_recursive(chain, mid + 1, end_blk, addresses, topics, sem),
+                    self._fetch_log_chunk_recursive(
+                        chain,
+                        start_blk,
+                        mid,
+                        addresses,
+                        topics,
+                        sem,
+                        per_request_timeout=per_request_timeout,
+                        max_split_depth=max_split_depth,
+                        _depth=_depth + 1,
+                    ),
+                    self._fetch_log_chunk_recursive(
+                        chain,
+                        mid + 1,
+                        end_blk,
+                        addresses,
+                        topics,
+                        sem,
+                        per_request_timeout=per_request_timeout,
+                        max_split_depth=max_split_depth,
+                        _depth=_depth + 1,
+                    ),
                 )
                 return left + right
             raise
@@ -2342,8 +2565,11 @@ class Web3LiquidityMonitor:
         *,
         max_concurrency: int = 1,
         chunk_size_override: Optional[int] = None,
+        per_request_timeout: Optional[float] = None,
+        on_chunk: Optional[Callable[[list[dict[str, Any]]], Awaitable[None]]] = None,
+        partial_ok: bool = False,
     ) -> list[dict[str, Any]]:
-        """Query eth_getLogs in safe chunks with optional bounded concurrency & recursive splitting."""
+        """Query eth_getLogs in safe chunks with bounded concurrency, progressive callback, & auto-splitting."""
         if not addresses or from_block > to_block:
             return []
 
@@ -2360,22 +2586,44 @@ class Web3LiquidityMonitor:
             cursor = end + 1
 
         sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+        async def _run_one(start_b: int, end_b: int) -> list[dict[str, Any]]:
+            try:
+                logs = await self._fetch_log_chunk_recursive(
+                    chain,
+                    start_b,
+                    end_b,
+                    addresses,
+                    topics,
+                    sem,
+                    per_request_timeout=per_request_timeout,
+                )
+                if on_chunk is not None and logs:
+                    await on_chunk(logs)
+                return logs
+            except Exception as exc:
+                if partial_ok:
+                    logger.warning(
+                        "Skipping failed eth_getLogs chunk (partial_ok enabled)",
+                        extra={
+                            "ctx": {
+                                "chain": chain.key,
+                                "from": start_b,
+                                "to": end_b,
+                                "error": str(exc)[:140],
+                            }
+                        },
+                    )
+                    return []
+                raise
+
         if max_concurrency <= 1 or len(ranges) == 1:
             results: list[dict[str, Any]] = []
             for start_b, end_b in ranges:
-                results.extend(
-                    await self._fetch_log_chunk_recursive(
-                        chain, start_b, end_b, addresses, topics, sem
-                    )
-                )
+                results.extend(await _run_one(start_b, end_b))
             return results
 
-        chunk_lists = await asyncio.gather(
-            *[
-                self._fetch_log_chunk_recursive(chain, s, e, addresses, topics, sem)
-                for s, e in ranges
-            ]
-        )
+        chunk_lists = await asyncio.gather(*[_run_one(s, e) for s, e in ranges])
         merged: list[dict[str, Any]] = []
         for lst in chunk_lists:
             merged.extend(lst)

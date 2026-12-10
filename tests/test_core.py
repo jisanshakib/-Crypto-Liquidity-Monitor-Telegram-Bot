@@ -9,7 +9,7 @@ import unittest
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any
+from typing import Any, Optional
 from unittest.mock import patch
 
 import bot.database as database_module
@@ -55,6 +55,7 @@ from bot.telegram_admin import (
 )
 from bot.watchdog import WatchdogSupervisor
 from bot.web3_monitor import (
+    RPCError,
     RPCFailoverPool,
     Web3LiquidityMonitor,
     decode_abi_string_or_bytes32,
@@ -1205,10 +1206,11 @@ class TestWalletMonitoringPriorityAndHistory(unittest.IsolatedAsyncioTestCase):
             hard_timeout_seconds=0.15,
         )
         self.assertTrue(fast_report.timed_out)
-        self.assertEqual(fast_report.total_count, 1)  # DB native BNB still returned!
+        # DB native BNB + the 2 recently backfilled USDT events within 24h are all returned instantly!
+        self.assertEqual(fast_report.total_count, 3)
         self.assertEqual(fast_report.incoming_count, 1)
-        self.assertEqual(fast_report.outgoing_count, 0)
-        self.assertEqual(fast_report.special_outgoing_gt_100_count, 0)
+        self.assertEqual(fast_report.outgoing_count, 2)
+        self.assertEqual(fast_report.special_outgoing_gt_100_count, 1)
         self.assertIn("timed out", (fast_report.note or "").lower())
 
         # Verify decode_transfer_log helper directly
@@ -2394,6 +2396,173 @@ class TestStrictTargetTokenAndWindowAccuracy(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Target Filter:</b> USDT", html_72)
         self.assertIn("Total Transactions:</b> <b>8</b>", html_72)
         self.assertIn("Special Outgoing (&gt;$100 USD):</b> <b>3</b>", html_72)
+
+    async def test_ethereum_48h_72h_safe_chunking_ht_split_and_db_backfill(self) -> None:
+        """Verify Ethereum 24h/48h/72h avoid wide-range HT timeouts, split on timeout, and backfill DB."""
+        chains = build_default_chains()
+        db = InMemoryDatabase()
+        price_engine = PriceEngine(chains=chains)
+
+        async def _noop(_a: Any) -> bool:
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains, db=db, price_engine=price_engine, alert_callback=_noop
+        )
+
+        wallet_addr = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        other_addr = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        usdt_eth = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        head_block = 21_500_000  # Realistic Ethereum head (12s/block -> 300 blocks/hour)
+
+        def _blk_at_hours_ago(h: float) -> int:
+            return head_block - int(h * 300)
+
+        # Transfers across 0-24h, 24-48h, 48-72h, and >72h (6 decimals for ETH USDT!)
+        eth_transfers = [
+            # 0-24h (10h ago): 1 IN ($1000), 1 OUT ($300 -> >$100)
+            ("IN", _blk_at_hours_ago(10), 1000, "0x" + "11" * 32, 0),
+            ("OUT", _blk_at_hours_ago(10), 300, "0x" + "12" * 32, 1),
+            # 24-48h (36h ago): 2 IN ($500, $750), 1 OUT ($200 -> >$100)
+            ("IN", _blk_at_hours_ago(36), 500, "0x" + "21" * 32, 0),
+            ("IN", _blk_at_hours_ago(36), 750, "0x" + "22" * 32, 1),
+            ("OUT", _blk_at_hours_ago(36), 200, "0x" + "23" * 32, 2),
+            # 48-72h (60h ago): 1 IN ($400), 2 OUT ($50, $600 -> 1 >$100)
+            ("IN", _blk_at_hours_ago(60), 400, "0x" + "31" * 32, 0),
+            ("OUT", _blk_at_hours_ago(60), 50, "0x" + "32" * 32, 1),
+            ("OUT", _blk_at_hours_ago(60), 600, "0x" + "33" * 32, 2),
+            # >72h (78h ago): MUST be excluded from all three windows!
+            ("IN", _blk_at_hours_ago(78), 999, "0x" + "41" * 32, 0),
+            ("OUT", _blk_at_hours_ago(78), 999, "0x" + "42" * 32, 1),
+        ]
+
+        max_seen_span = 0
+        split_triggered = False
+
+        async def _fake_eth_rpc(
+            method: str, params: list[Any], *, timeout_seconds: Optional[float] = None
+        ) -> Any:
+            nonlocal max_seen_span, split_triggered
+            if method == "eth_blockNumber":
+                return hex(head_block)
+            if method == "eth_getBlockByNumber":
+                blk = int(params[0], 16)
+                blk_ts = now_ts - int((head_block - blk) * 12)
+                return {"timestamp": hex(blk_ts)}
+            if method == "eth_getLogs":
+                flt = params[0]
+                fb = int(flt["fromBlock"], 16)
+                tb = int(flt["toBlock"], 16)
+                span = tb - fb + 1
+                max_seen_span = max(max_seen_span, span)
+                # Ensure no oversized chunk (>1000 blocks) is ever sent on Ethereum
+                if span > 1000:
+                    raise RPCError("Hard timeout (HT): block range too wide")
+                # Also simulate a strict public RPC that times out above 600 blocks -> must auto-split!
+                if span > 600:
+                    split_triggered = True
+                    raise RPCError("HTTP timeout (3.5s) on publicnode")
+                topics = flt["topics"]
+                want_dir = "IN" if topics[1] is None else "OUT"
+                out: list[dict[str, Any]] = []
+                for d, blk, amt_usd, txh, lidx in eth_transfers:
+                    if d == want_dir and fb <= blk <= tb:
+                        t1 = encode_topic_address(other_addr if d == "IN" else wallet_addr)
+                        t2 = encode_topic_address(wallet_addr if d == "IN" else other_addr)
+                        out.append(
+                            {
+                                "address": usdt_eth,
+                                "topics": [TOPIC_TRANSFER, t1, t2],
+                                "data": "0x" + _encode_uint256(amt_usd * 10**6),
+                                "transactionHash": txh,
+                                "logIndex": hex(lidx),
+                                "blockNumber": hex(blk),
+                            }
+                        )
+                return out
+            return None
+
+        monitor._rpc_pools["ethereum"].rpc_call = _fake_eth_rpc  # type: ignore[method-assign]
+
+        r24 = await monitor.fetch_wallet_window_report(
+            "ethereum", wallet_addr, hours=24, target_tokens=[usdt_eth]
+        )
+        r48 = await monitor.fetch_wallet_window_report(
+            "ethereum", wallet_addr, hours=48, target_tokens=[usdt_eth]
+        )
+        r72 = await monitor.fetch_wallet_window_report(
+            "ethereum", wallet_addr, hours=72, target_tokens=[usdt_eth]
+        )
+
+        # Safe chunking + automatic timeout-splitting succeeded with ZERO timeouts!
+        self.assertLessEqual(max_seen_span, 1000)
+        self.assertTrue(split_triggered)
+        self.assertFalse(r24.timed_out)
+        self.assertFalse(r48.timed_out)
+        self.assertFalse(r72.timed_out)
+
+        # Distinct block spans (never collapsing 72h into 48h or 24h)
+        self.assertGreater(r24.from_block, r48.from_block)
+        self.assertGreater(r48.from_block, r72.from_block)
+        self.assertGreaterEqual(r72.to_block - r72.from_block, 21_000)
+
+        # Distinct, exact counts across 24h, 48h, and 72h
+        self.assertEqual(
+            (r24.total_count, r24.incoming_count, r24.outgoing_count, r24.special_outgoing_gt_100_count),
+            (2, 1, 1, 1),
+        )
+        self.assertEqual(
+            (r48.total_count, r48.incoming_count, r48.outgoing_count, r48.special_outgoing_gt_100_count),
+            (5, 3, 2, 2),
+        )
+        self.assertEqual(
+            (r72.total_count, r72.incoming_count, r72.outgoing_count, r72.special_outgoing_gt_100_count),
+            (8, 4, 4, 3),
+        )
+
+        # Verify distinct window labels & block ranges in HTML templates
+        html_24 = format_wallet_window_report_html(r24, target_tokens_label="USDT")
+        html_48 = format_wallet_window_report_html(r48, target_tokens_label="USDT")
+        html_72 = format_wallet_window_report_html(r72, target_tokens_label="USDT")
+        self.assertIn("Last 24 Hours", html_24)
+        self.assertIn("Last 48 Hours", html_48)
+        self.assertIn("Last 72 Hours", html_72)
+        self.assertIn(f"{r48.from_block:,}", html_48)
+        self.assertIn(f"{r72.from_block:,}", html_72)
+
+        # Verify ALL 8 events were persisted/backfilled into DB `wallet_events` (alert_sent=True)
+        db_evs_72 = await db.list_wallet_events_since(
+            "ethereum", wallet_addr, 72, allowed_token_addresses=[usdt_eth], include_native=False
+        )
+        self.assertEqual(len(db_evs_72), 8)
+        self.assertTrue(all(ev.alert_sent for ev in db_evs_72))
+
+        # Even if RPC subsequently goes completely offline, backfilled DB returns exact distinct 24h/48h/72h counts!
+        async def _offline_rpc(*_a: Any, **_kw: Any) -> Any:
+            raise RPCError("All endpoints offline")
+
+        monitor._rpc_pools["ethereum"].rpc_call = _offline_rpc  # type: ignore[method-assign]
+        monitor._window_backfill_cache.clear()
+        off24 = await monitor.fetch_wallet_window_report(
+            "ethereum", wallet_addr, hours=24, target_tokens=[usdt_eth]
+        )
+        off48 = await monitor.fetch_wallet_window_report(
+            "ethereum", wallet_addr, hours=48, target_tokens=[usdt_eth]
+        )
+        off72 = await monitor.fetch_wallet_window_report(
+            "ethereum", wallet_addr, hours=72, target_tokens=[usdt_eth]
+        )
+        self.assertEqual((off24.total_count, off48.total_count, off72.total_count), (2, 5, 8))
+        self.assertEqual(
+            (
+                off24.special_outgoing_gt_100_count,
+                off48.special_outgoing_gt_100_count,
+                off72.special_outgoing_gt_100_count,
+            ),
+            (1, 2, 3),
+        )
 
 
 if __name__ == "__main__":

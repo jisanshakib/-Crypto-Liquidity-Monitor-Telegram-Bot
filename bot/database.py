@@ -1031,6 +1031,46 @@ class PostgresDatabase:
         )
         return row is not None
 
+    async def bulk_upsert_wallet_events(self, events: list[WalletEvent]) -> int:
+        """Batch-insert historical/backfilled wallet events with ON CONFLICT (event_key) DO NOTHING."""
+        if not events:
+            return 0
+        sql = """
+            INSERT INTO public.wallet_events (
+                event_key, tx_hash, log_index, chain, wallet_address,
+                direction, counterparty, token_symbol, token_address,
+                amount, amount_usd, block_number, block_timestamp,
+                alert_sent, is_priority_outgoing
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            ON CONFLICT (event_key) DO NOTHING
+        """
+        rows_args = [
+            (
+                ev.event_key,
+                ev.tx_hash.lower(),
+                int(ev.log_index),
+                ev.chain.lower(),
+                ev.wallet_address,
+                ev.direction.upper(),
+                ev.counterparty,
+                ev.token_symbol,
+                ev.token_address,
+                float(ev.amount),
+                float(ev.amount_usd),
+                int(ev.block_number),
+                _parse_iso_datetime(ev.block_timestamp),
+                bool(ev.alert_sent),
+                bool(ev.is_priority_outgoing),
+            )
+            for ev in events
+        ]
+        await self._run_with_retry(
+            "bulk_upsert_wallet_events",
+            lambda c: c.executemany(sql, rows_args),
+        )
+        return len(rows_args)
+
     async def mark_wallet_event_alert_sent(self, event_key: str, alert_sent: bool = True) -> None:
         sql = "UPDATE public.wallet_events SET alert_sent = $1 WHERE event_key = $2"
         await self._run_with_retry(
@@ -1559,6 +1599,14 @@ class InMemoryDatabase:
             return False
         self._wallet_events[event.event_key] = event
         return True
+
+    async def bulk_upsert_wallet_events(self, events: list[WalletEvent]) -> int:
+        inserted = 0
+        for ev in events:
+            if ev.event_key not in self._wallet_events:
+                self._wallet_events[ev.event_key] = ev
+                inserted += 1
+        return inserted
 
     async def mark_wallet_event_alert_sent(self, event_key: str, alert_sent: bool = True) -> None:
         if event_key in self._wallet_events:

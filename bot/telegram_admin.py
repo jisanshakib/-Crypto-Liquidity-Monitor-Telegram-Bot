@@ -355,17 +355,17 @@ def format_wallet_window_report_html(
     special_cnt = report.special_outgoing_gt_100_count
 
     wallet_link = f'<a href="{esc(report.explorer_url)}/address/{esc(report.wallet_address)}">Explorer</a>'
-    status_line = (
-        f"⚠️ <i>{esc(report.note)}</i>"
-        if report.timed_out and report.note
-        else (
-            f"ℹ️ <i>{esc(report.note)}</i>"
-            if report.note
-            else f"🧱 <i>Blocks {report.from_block:,} → {report.to_block:,}</i>"
-            if report.to_block > 0
-            else "⚡ <i>Indexed DB Summary</i>"
+    footer_lines: list[str] = []
+    if report.to_block > 0:
+        span_blocks = max(0, report.to_block - report.from_block)
+        footer_lines.append(
+            f"🧱 <i>Last {report.hours}h · Blocks {report.from_block:,} → {report.to_block:,} ({span_blocks:,} blks)</i>"
         )
-    )
+    else:
+        footer_lines.append(f"⚡ <i>Indexed DB Summary (Last {report.hours}h)</i>")
+    if report.note:
+        prefix = "⚠️" if report.timed_out else "ℹ️"
+        footer_lines.append(f"{prefix} <i>{esc(report.note)}</i>")
 
     lines = [
         f"📊 <b>Wallet Summary — Last {report.hours} Hours</b>  ·  <b>{esc(report.chain_name)}</b>",
@@ -383,7 +383,7 @@ def format_wallet_window_report_html(
             f"📤 <b>Total Outgoing:</b> <b>{out_cnt:,}</b>",
             f"🔥 <b>Special Outgoing (&gt;$100 USD):</b> <b>{special_cnt:,}</b>",
             "━━━━━━━━━━━━━━━━━━",
-            status_line,
+            *footer_lines,
         ]
     )
     return "\n".join(lines)

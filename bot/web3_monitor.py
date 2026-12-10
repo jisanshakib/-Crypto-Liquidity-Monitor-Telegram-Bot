@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from bot.abis import (
     SELECTOR_AGGREGATOR_DECIMALS,
+    SELECTOR_BALANCE_OF,
     SELECTOR_DECIMALS,
     SELECTOR_GET_PAIR,
     SELECTOR_GET_RESERVES,
@@ -647,6 +648,56 @@ class Web3LiquidityMonitor:
         pool = self._rpc_pools[chain_key.lower()]
         result = await pool.rpc_call("eth_getBalance", [normalize_address(address), "latest"])
         return parse_hex_int(result)
+
+    async def get_erc20_balance(
+        self, chain_key: str, token_address: str, wallet_address: str
+    ) -> int:
+        """Fetch raw ERC-20 `balanceOf(wallet_address)` via read-only `eth_call`."""
+        calldata = SELECTOR_BALANCE_OF + encode_address_word(wallet_address)
+        result = await self._eth_call(chain_key.lower(), normalize_address(token_address), calldata)
+        cleaned = str(result or "").strip().lower()
+        if not cleaned or cleaned == "0x":
+            raise RPCError("Empty ERC-20 balanceOf eth_call result")
+        raw = parse_hex_int(cleaned)
+        if raw < 0:
+            raise RPCError(f"Negative ERC-20 balanceOf result: {raw}")
+        return raw
+
+    async def _fetch_wallet_token_balance_safe(
+        self,
+        chain_key: str,
+        token_address: str,
+        wallet_address: str,
+        *,
+        decimals: int,
+        price_usd: Decimal,
+        timeout_seconds: float = 4.0,
+    ) -> tuple[Optional[Decimal], Optional[Decimal]]:
+        """Timeout-bounded, fault-isolated ERC-20 balance lookup returning `(human_bal, usd_val)`.
+
+        Never raises so a transient RPC error/timeout can never delay or drop a wallet alert.
+        """
+        try:
+            raw_bal = await asyncio.wait_for(
+                self.get_erc20_balance(chain_key, token_address, wallet_address),
+                timeout=timeout_seconds,
+            )
+            bal_human = raw_to_human(raw_bal, decimals)
+            bal_usd = bal_human * price_usd if price_usd > 0 else None
+            return bal_human, bal_usd
+        except Exception as exc:
+            logger.debug(
+                "Target wallet ERC-20 balanceOf lookup failed (non-fatal)",
+                extra={
+                    "ctx": {
+                        "chain": chain_key,
+                        "token": token_address,
+                        "wallet": wallet_address,
+                        "error": str(exc)[:140],
+                    }
+                },
+            )
+            return None, None
 
     async def get_block_timestamp(self, chain_key: str, block_number: int) -> int:
         """Fetch UNIX timestamp (seconds) of a specific block with TTL caching."""
@@ -1669,6 +1720,13 @@ class Web3LiquidityMonitor:
                 continue
 
             if (should_alert_in or is_prio_out) and self._wallet_alert_callback is not None:
+                cur_bal, cur_bal_usd = await self._fetch_wallet_token_balance_safe(
+                    chain.key,
+                    token_addr,
+                    wallet.wallet_address,
+                    decimals=asset.decimals,
+                    price_usd=price_usd,
+                )
                 alert = WalletAlert(
                     direction=direction,
                     is_priority_outgoing=is_prio_out,
@@ -1688,6 +1746,8 @@ class Web3LiquidityMonitor:
                     block_number=block_number,
                     block_timestamp=ts_iso,
                     explorer_url=chain.explorer_url,
+                    current_balance=cur_bal,
+                    current_balance_usd=cur_bal_usd,
                 )
                 if not await self._dispatch_wallet_alert_safe(alert, event_key):
                     all_ok = False
@@ -1788,6 +1848,10 @@ class Web3LiquidityMonitor:
                         return
 
                     if (should_alert_in or is_prio_out) and self._wallet_alert_callback is not None:
+                        cur_native_bal = raw_to_human(max(0, cur_wei), 18)
+                        cur_native_bal_usd = (
+                            cur_native_bal * native_price if native_price > 0 else None
+                        )
                         alert = WalletAlert(
                             direction=direction,
                             is_priority_outgoing=is_prio_out,
@@ -1809,6 +1873,8 @@ class Web3LiquidityMonitor:
                             block_number=latest_block,
                             block_timestamp=ts_iso,
                             explorer_url=chain.explorer_url,
+                            current_balance=cur_native_bal,
+                            current_balance_usd=cur_native_bal_usd,
                         )
                         delivered = await self._dispatch_wallet_alert_safe(alert, event_key)
                         if not delivered:

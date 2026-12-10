@@ -345,6 +345,20 @@ def format_single_liquidity_html(
     )
 
 
+def _format_wallet_balance_line(alert: WalletAlert) -> str:
+    """Render the target wallet's current balance of the targeted token consistently for IN & OUT."""
+    sym = esc(alert.token_symbol)
+    if alert.current_balance is None:
+        return f"💼 <b>Current {sym} Balance:</b> <i>Unavailable</i>"
+    qty_str = fmt_token_qty(alert.current_balance)
+    if alert.current_balance_usd is not None:
+        return (
+            f"💼 <b>Current {sym} Balance:</b> "
+            f"<code>{qty_str} {sym}</code> (<b>{fmt_usd(alert.current_balance_usd)}</b>)"
+        )
+    return f"💼 <b>Current {sym} Balance:</b> <code>{qty_str} {sym}</code>"
+
+
 def format_wallet_inflow_alert_html(alert: WalletAlert) -> str:
     """Render a clean HTML alert for a Target Wallet/Contract Token Increase (Incoming)."""
     wallet_title = (
@@ -367,6 +381,7 @@ def format_wallet_inflow_alert_html(alert: WalletAlert) -> str:
         f"📄 <b>Address:</b> <code>{esc(alert.wallet_address)}</code>",
         "",
         f"🪙 <b>Received:</b> <b>+{fmt_token_qty(alert.amount)} {esc(alert.token_symbol)}</b> (<b>{fmt_usd(alert.amount_usd)}</b>)",
+        _format_wallet_balance_line(alert),
         f"⚡ <b>Alert Threshold:</b> ≥ {fmt_usd(alert.threshold_usd)}",
     ]
     if alert.counterparty:
@@ -410,6 +425,7 @@ def format_priority_outgoing_alert_html(alert: WalletAlert) -> str:
         f"📄 <b>Address:</b> <code>{esc(alert.wallet_address)}</code>",
         "",
         f"📤 <b>Outgoing Amount:</b> <b>-{fmt_token_qty(alert.amount)} {esc(alert.token_symbol)}</b> (<b>{fmt_usd(alert.amount_usd)}</b>)",
+        _format_wallet_balance_line(alert),
         f"⚡ <b>Priority Threshold:</b> ≥ {fmt_usd(alert.threshold_usd)}",
     ]
     if alert.counterparty:

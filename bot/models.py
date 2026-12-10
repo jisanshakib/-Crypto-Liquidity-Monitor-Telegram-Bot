@@ -319,6 +319,8 @@ class WalletAlert:
     block_number: int
     block_timestamp: str
     explorer_url: str
+    current_balance: Optional[Decimal] = None
+    current_balance_usd: Optional[Decimal] = None
 
 
 @dataclass

@@ -21,6 +21,7 @@ ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 SELECTOR_NAME = "0x06fdde03"          # name()
 SELECTOR_SYMBOL = "0x95d89b41"        # symbol()
 SELECTOR_DECIMALS = "0x313ce567"      # decimals()
+SELECTOR_BALANCE_OF = "0x70a08231"    # balanceOf(address)
 SELECTOR_TOKEN0 = "0x0dfe1681"        # token0()
 SELECTOR_TOKEN1 = "0xd21220a7"        # token1()
 SELECTOR_GET_RESERVES = "0x0902f1ac"  # getReserves()

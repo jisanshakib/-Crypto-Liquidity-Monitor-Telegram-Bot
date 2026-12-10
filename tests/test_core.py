@@ -3707,6 +3707,260 @@ class TestAlertDeliveryResilience(unittest.IsolatedAsyncioTestCase):
             self.assertIn(tg_mod.BTN_TOKENS_HUB, home_labels)
             self.assertIn(tg_mod.BTN_MANAGE_ADMINS, home_labels)
 
+    async def test_wallet_notifications_show_targeted_token_balance_for_in_out_and_fallback(self) -> None:
+        """Verify targeted token balance on IN & OUT alerts (ERC-20 decimals, native, error & timeout fallback)."""
+        from bot.abis import SELECTOR_BALANCE_OF, TOPIC_TRANSFER
+        from bot.telegram_admin import (
+            format_priority_outgoing_alert_html,
+            format_wallet_inflow_alert_html,
+        )
+
+        chains = build_default_chains()
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=1001)
+        await db.update_bot_config(
+            default_min_usd=100.0,
+            priority_outgoing_enabled=True,
+            priority_outgoing_min_usd=500.0,
+            public_notifications_enabled=True,
+        )
+
+        # 1) ERC-20 targeted token (Ethereum USDT, 6 decimals)
+        eth_usdt = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+        wallet_addr = "0x4444444444444444444444444444444444444444"
+        counterparty = "0x5555555555555555555555555555555555555555"
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                id=None,
+                chain="ethereum",
+                wallet_address=wallet_addr,
+                label="ETH Treasury",
+                target_tokens=[eth_usdt],
+                min_usd_threshold=100.0,
+                priority_outgoing_enabled=True,
+                is_active=True,
+            )
+        )
+
+        # 2) Native coin targeted wallet (BSC BNB, 18 decimals)
+        bsc_wallet = "0x6666666666666666666666666666666666666666"
+        await db.upsert_watched_wallet(
+            WatchedWallet(
+                id=None,
+                chain="bsc",
+                wallet_address=bsc_wallet,
+                label="BNB Vault",
+                target_tokens=["NATIVE"],
+                min_usd_threshold=100.0,
+                priority_outgoing_enabled=True,
+                is_active=True,
+            )
+        )
+
+        pe = PriceEngine(chains=chains)
+        received_alerts: list[WalletAlert] = []
+
+        async def _noop_liq(_a: LiquidityAlert) -> bool:
+            return True
+
+        async def _capture_wallet(alert: WalletAlert) -> bool:
+            received_alerts.append(alert)
+            return True
+
+        monitor = Web3LiquidityMonitor(
+            chains=chains,
+            db=db,
+            price_engine=pe,
+            alert_callback=_noop_liq,
+            wallet_alert_callback=_capture_wallet,
+        )
+
+        async def _fake_block_ts(_chain_key: str, _block_num: int) -> str:
+            return "2026-12-10T12:00:00+00:00"
+
+        monitor._get_block_timestamp_iso = _fake_block_ts  # type: ignore[method-assign]
+
+        def _pad(addr: str) -> str:
+            return "0x" + addr.lower().removeprefix("0x").rjust(64, "0")
+
+        def _mk_transfer_log(
+            *,
+            token: str,
+            from_addr: str,
+            to_addr: str,
+            raw_amount: int,
+            tx_hash: str,
+            log_index: int,
+            block_num: int,
+        ) -> dict[str, Any]:
+            return {
+                "address": token,
+                "topics": [TOPIC_TRANSFER, _pad(from_addr), _pad(to_addr)],
+                "data": hex(raw_amount),
+                "transactionHash": tx_hash,
+                "logIndex": hex(log_index),
+                "blockNumber": hex(block_num),
+            }
+
+        eth_wallets = await db.list_watched_wallets(chain="ethereum", active_only=True)
+        eth_calls_seen: list[tuple[str, str, str]] = []
+        # Sequence of raw 6-decimal USDT balances returned by balanceOf:
+        # 1) After IN (+2,500 USDT): 12,345.678900 USDT -> 12_345_678_900
+        # 2) After OUT (-1,000 USDT): 11,345.678900 USDT -> 11_345_678_900
+        # 3) RPC error fallback on next IN
+        # 4) Empty "0x" fallback on next OUT
+        balance_responses: list[Any] = [
+            "0x" + format(12_345_678_900, "064x"),
+            "0x" + format(11_345_678_900, "064x"),
+            RuntimeError("RPC balanceOf timeout"),
+            "0x",
+        ]
+
+        async def _mock_eth_call(chain_key: str, to_addr: str, calldata: str) -> str:
+            eth_calls_seen.append((chain_key, to_addr.lower(), calldata.lower()))
+            nxt = balance_responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return str(nxt)
+
+        monitor._eth_call = _mock_eth_call  # type: ignore[method-assign]
+
+        # 1a. ERC-20 IN (+2,500 USDT, 6 decimals)
+        in_log = _mk_transfer_log(
+            token=eth_usdt,
+            from_addr=counterparty,
+            to_addr=wallet_addr,
+            raw_amount=2_500 * 10**6,
+            tx_hash="0x" + "1" * 64,
+            log_index=1,
+            block_num=21_000_100,
+        )
+        ok_in = await monitor._handle_wallet_transfer_log(chains["ethereum"], in_log, eth_wallets)
+        self.assertTrue(ok_in)
+
+        # 1b. ERC-20 OUT (-1,000 USDT, 6 decimals)
+        out_log = _mk_transfer_log(
+            token=eth_usdt,
+            from_addr=wallet_addr,
+            to_addr=counterparty,
+            raw_amount=1_000 * 10**6,
+            tx_hash="0x" + "2" * 64,
+            log_index=2,
+            block_num=21_000_101,
+        )
+        ok_out = await monitor._handle_wallet_transfer_log(chains["ethereum"], out_log, eth_wallets)
+        self.assertTrue(ok_out)
+
+        self.assertEqual(len(received_alerts), 2)
+        erc20_in_alert, erc20_out_alert = received_alerts[0], received_alerts[1]
+
+        # Verify exact ABI calldata (balanceOf selector + 32-byte padded wallet address)
+        expected_calldata = (SELECTOR_BALANCE_OF + wallet_addr.lower().removeprefix("0x").rjust(64, "0")).lower()
+        self.assertEqual(eth_calls_seen[0], ("ethereum", eth_usdt.lower(), expected_calldata))
+        self.assertEqual(eth_calls_seen[1], ("ethereum", eth_usdt.lower(), expected_calldata))
+
+        # Verify exact Decimal scaling for 6-decimal USDT
+        self.assertEqual(erc20_in_alert.direction, "IN")
+        self.assertEqual(erc20_in_alert.current_balance, Decimal("12345.678900"))
+        self.assertEqual(erc20_in_alert.current_balance_usd, Decimal("12345.678900"))
+        in_html = format_wallet_inflow_alert_html(erc20_in_alert)
+        self.assertIn("💼 <b>Current USDT Balance:</b> <code>12,345.68 USDT</code> (<b>$12,345.68</b>)", in_html)
+
+        self.assertEqual(erc20_out_alert.direction, "OUT")
+        self.assertTrue(erc20_out_alert.is_priority_outgoing)
+        self.assertEqual(erc20_out_alert.current_balance, Decimal("11345.678900"))
+        self.assertEqual(erc20_out_alert.current_balance_usd, Decimal("11345.678900"))
+        out_html = format_priority_outgoing_alert_html(erc20_out_alert)
+        self.assertIn("💼 <b>Current USDT Balance:</b> <code>11,345.68 USDT</code> (<b>$11,345.68</b>)", out_html)
+
+        # 1c. Balance-fetch error & empty-hex fallback must NEVER drop or crash valid IN/OUT alerts
+        in_err_log = _mk_transfer_log(
+            token=eth_usdt,
+            from_addr=counterparty,
+            to_addr=wallet_addr,
+            raw_amount=500 * 10**6,
+            tx_hash="0x" + "3" * 64,
+            log_index=3,
+            block_num=21_000_102,
+        )
+        out_empty_log = _mk_transfer_log(
+            token=eth_usdt,
+            from_addr=wallet_addr,
+            to_addr=counterparty,
+            raw_amount=750 * 10**6,
+            tx_hash="0x" + "4" * 64,
+            log_index=4,
+            block_num=21_000_103,
+        )
+        self.assertTrue(await monitor._handle_wallet_transfer_log(chains["ethereum"], in_err_log, eth_wallets))
+        self.assertTrue(await monitor._handle_wallet_transfer_log(chains["ethereum"], out_empty_log, eth_wallets))
+        self.assertEqual(len(received_alerts), 4)
+        self.assertIsNone(received_alerts[2].current_balance)
+        self.assertIsNone(received_alerts[3].current_balance)
+        self.assertIn(
+            "💼 <b>Current USDT Balance:</b> <i>Unavailable</i>",
+            format_wallet_inflow_alert_html(received_alerts[2]),
+        )
+        self.assertIn(
+            "💼 <b>Current USDT Balance:</b> <i>Unavailable</i>",
+            format_priority_outgoing_alert_html(received_alerts[3]),
+        )
+
+        # 1d. Timeout fallback inside _fetch_wallet_token_balance_safe must return (None, None) cleanly
+        async def _slow_balance(_ck: str, _tok: str, _wal: str) -> int:
+            await asyncio.sleep(1.0)
+            return 999
+
+        monitor.get_erc20_balance = _slow_balance  # type: ignore[method-assign]
+        t_bal, t_usd = await monitor._fetch_wallet_token_balance_safe(
+            "ethereum",
+            eth_usdt,
+            wallet_addr,
+            decimals=6,
+            price_usd=Decimal("1"),
+            timeout_seconds=0.05,
+        )
+        self.assertIsNone(t_bal)
+        self.assertIsNone(t_usd)
+
+        # 2) Native coin IN & OUT (BSC BNB, 18 decimals @ $600/BNB)
+        async def _fake_native_price(_ck: str) -> Decimal:
+            return Decimal("600")
+
+        pe.get_native_price_usd = _fake_native_price  # type: ignore[method-assign]
+        bsc_wallets = await db.list_watched_wallets(chain="bsc", active_only=True)
+        wei_seq = [
+            10 * 10**18,  # baseline: 10 BNB
+            15 * 10**18,  # IN: +5 BNB -> current balance 15 BNB ($9,000)
+            12 * 10**18,  # OUT: -3 BNB -> current balance 12 BNB ($7,200)
+        ]
+
+        async def _mock_native_bal(_ck: str, _addr: str) -> int:
+            return wei_seq.pop(0)
+
+        monitor.get_native_balance = _mock_native_bal  # type: ignore[method-assign]
+        await monitor._check_wallet_native_balances(chains["bsc"], bsc_wallets, 45_000_000)
+        await monitor._check_wallet_native_balances(chains["bsc"], bsc_wallets, 45_000_001)
+        await monitor._check_wallet_native_balances(chains["bsc"], bsc_wallets, 45_000_002)
+
+        self.assertEqual(len(received_alerts), 6)
+        native_in, native_out = received_alerts[4], received_alerts[5]
+        self.assertEqual(native_in.direction, "IN")
+        self.assertEqual(native_in.current_balance, Decimal("15"))
+        self.assertEqual(native_in.current_balance_usd, Decimal("9000"))
+        self.assertIn(
+            "💼 <b>Current BNB Balance:</b> <code>15.0000 BNB</code> (<b>$9,000.00</b>)",
+            format_wallet_inflow_alert_html(native_in),
+        )
+
+        self.assertEqual(native_out.direction, "OUT")
+        self.assertTrue(native_out.is_priority_outgoing)
+        self.assertEqual(native_out.current_balance, Decimal("12"))
+        self.assertEqual(native_out.current_balance_usd, Decimal("7200"))
+        self.assertIn(
+            "💼 <b>Current BNB Balance:</b> <code>12.0000 BNB</code> (<b>$7,200.00</b>)",
+            format_priority_outgoing_alert_html(native_out),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

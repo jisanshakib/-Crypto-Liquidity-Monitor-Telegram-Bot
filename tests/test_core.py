@@ -3117,6 +3117,183 @@ class TestAlertDeliveryResilience(unittest.IsolatedAsyncioTestCase):
             _, adm_kb = await bot._build_admin_management_view()
             self.assertEqual(len(adm_kb.inline_keyboard[0]), 2)  # SubAdmin1 | SubAdmin2
 
+    async def test_bottom_reply_keyboard_layout_routing_and_permissions(self) -> None:
+        """Verify bottom ReplyKeyboardMarkup docking on /start & /admin, text button routing, and role isolation."""
+        import bot.telegram_admin as tg_mod
+
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=-100555,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=-100555)
+        await db.add_bot_admin(user_id=1002, label="SubAdmin", added_by=1001)
+        pe = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        w3 = Web3LiquidityMonitor(chains=settings.chains, db=db, price_engine=pe, alert_callback=_noop)
+
+        class _StubNfxcf:
+            async def get_metrics(self) -> Any:
+                from bot.nfxcf_monitor import NfxcfMetrics
+
+                return NfxcfMetrics(unique_participants=123, mint_events=125)
+
+        bot = TelegramAdminBot(
+            settings=settings,
+            db=db,
+            monitor=w3,
+            watchdog=WatchdogSupervisor(db=db),
+            nfxcf_monitor=_StubNfxcf(),
+        )
+        await bot.refresh_admin_cache()
+
+        class _InlineBtn:
+            def __init__(self, text: str, callback_data: str = "") -> None:
+                self.text = text
+                self.callback_data = callback_data
+
+        class _InlineMarkup:
+            def __init__(self, rows: list[list[Any]]) -> None:
+                self.inline_keyboard = rows
+
+        class _ReplyBtn:
+            def __init__(self, text: str) -> None:
+                self.text = text
+
+        class _ReplyMarkup:
+            def __init__(
+                self,
+                keyboard: list[list[Any]],
+                *,
+                resize_keyboard: bool = False,
+                is_persistent: bool = False,
+            ) -> None:
+                self.keyboard = keyboard
+                self.resize_keyboard = resize_keyboard
+                self.is_persistent = is_persistent
+
+        class _FakeMsg:
+            def __init__(self, text: str = "") -> None:
+                self.text = text
+                self.replies: list[tuple[str, Any]] = []
+
+            async def reply_text(self, text: str = "", reply_markup: Any = None, **_kw: Any) -> None:
+                self.replies.append((text, reply_markup))
+
+        def _make_text_update(uid: int, text: str = "") -> Any:
+            return type(
+                "_Upd",
+                (),
+                {
+                    "effective_user": type("_U", (), {"id": uid, "username": f"u{uid}", "first_name": f"U{uid}"})(),
+                    "effective_chat": type("_C", (), {"id": uid, "type": "private"})(),
+                    "effective_message": _FakeMsg(text),
+                    "callback_query": None,
+                },
+            )()
+
+        with patch.object(tg_mod, "InlineKeyboardButton", _InlineBtn), patch.object(
+            tg_mod, "InlineKeyboardMarkup", _InlineMarkup
+        ), patch.object(tg_mod, "KeyboardButton", _ReplyBtn), patch.object(
+            tg_mod, "ReplyKeyboardMarkup", _ReplyMarkup
+        ):
+            # 1. Owner /start receives bottom ReplyKeyboardMarkup (resize_keyboard=True) with all 3 rows
+            own_start = _make_text_update(1001, "/start")
+            await bot._cmd_start(own_start, None)  # type: ignore[arg-type]
+            self.assertEqual(len(own_start.effective_message.replies), 1)
+            _, own_rk = own_start.effective_message.replies[0]
+            self.assertIsInstance(own_rk, _ReplyMarkup)
+            self.assertTrue(own_rk.resize_keyboard)
+            self.assertTrue(own_rk.is_persistent)
+            self.assertEqual(
+                [[b.text for b in row] for row in own_rk.keyboard],
+                [
+                    [tg_mod.BTN_TOKENS_HUB, tg_mod.BTN_WALLETS_HUB],
+                    [tg_mod.BTN_SETTINGS_HUB, tg_mod.BTN_SYSTEM_HEALTH],
+                    [tg_mod.BTN_NFXCF_COUNTER, tg_mod.BTN_MANAGE_ADMINS],
+                ],
+            )
+
+            # 2. Sub-Admin /admin gets bottom ReplyKeyboardMarkup WITHOUT Manage Admins
+            sub_admin = _make_text_update(1002, "/admin")
+            await bot._cmd_admin(sub_admin, None)  # type: ignore[arg-type]
+            _, sub_rk = sub_admin.effective_message.replies[0]
+            self.assertIsInstance(sub_rk, _ReplyMarkup)
+            self.assertEqual(
+                [[b.text for b in row] for row in sub_rk.keyboard],
+                [
+                    [tg_mod.BTN_TOKENS_HUB, tg_mod.BTN_WALLETS_HUB],
+                    [tg_mod.BTN_SETTINGS_HUB, tg_mod.BTN_SYSTEM_HEALTH],
+                    [tg_mod.BTN_NFXCF_COUNTER],
+                ],
+            )
+
+            # 3. Public user /start gets bottom ReplyKeyboardMarkup with ONLY public buttons (no admin/nFXCF)
+            pub_start = _make_text_update(7777, "/start")
+            await bot._cmd_start(pub_start, None)  # type: ignore[arg-type]
+            _, pub_rk = pub_start.effective_message.replies[0]
+            self.assertIsInstance(pub_rk, _ReplyMarkup)
+            self.assertTrue(pub_rk.resize_keyboard)
+            self.assertEqual(
+                [[b.text for b in row] for row in pub_rk.keyboard],
+                [[tg_mod.BTN_PUBLIC_PAUSE, tg_mod.BTN_PUBLIC_STATUS]],
+            )
+
+            # 4. Public user taps Pause Alerts -> bot_users deactivated & bottom keyboard flips to Resume Alerts
+            pub_pause = _make_text_update(7777, tg_mod.BTN_PUBLIC_PAUSE)
+            await bot._on_text(pub_pause, None)  # type: ignore[arg-type]
+            u_pub = await db.get_bot_user(7777)
+            assert u_pub is not None
+            self.assertFalse(u_pub.is_active)
+            _, paused_rk = pub_pause.effective_message.replies[0]
+            self.assertEqual(paused_rk.keyboard[0][0].text, tg_mod.BTN_PUBLIC_RESUME)
+
+            # Public user taps Resume Alerts -> reactivated cleanly
+            pub_resume = _make_text_update(7777, tg_mod.BTN_PUBLIC_RESUME)
+            await bot._on_text(pub_resume, None)  # type: ignore[arg-type]
+            self.assertTrue((await db.get_bot_user(7777)).is_active)  # type: ignore[union-attr]
+
+            # 5. Public user tapping ANY Admin / Owner / nFXCF bottom button is strictly denied!
+            for restricted_btn in (
+                tg_mod.BTN_TOKENS_HUB,
+                tg_mod.BTN_WALLETS_HUB,
+                tg_mod.BTN_SETTINGS_HUB,
+                tg_mod.BTN_SYSTEM_HEALTH,
+                tg_mod.BTN_NFXCF_COUNTER,
+                tg_mod.BTN_MANAGE_ADMINS,
+            ):
+                upd_denied = _make_text_update(7777, restricted_btn)
+                await bot._on_text(upd_denied, None)  # type: ignore[arg-type]
+                self.assertTrue(
+                    any("Access denied" in txt for txt, _ in upd_denied.effective_message.replies),
+                    f"Public user was not denied for {restricted_btn}",
+                )
+
+            # 6. Sub-Admin tapping bottom buttons routes cleanly & cancels any stale active input flow
+            bot._flows[1002] = tg_mod._AdminFlowState(mode="add_addr", chain="bsc")
+            sub_tok = _make_text_update(1002, tg_mod.BTN_TOKENS_HUB)
+            await bot._on_text(sub_tok, None)  # type: ignore[arg-type]
+            self.assertNotIn(1002, bot._flows)
+            self.assertIn("Liquidity &amp; Token Radar", sub_tok.effective_message.replies[0][0])
+
+            sub_nfxcf = _make_text_update(1002, tg_mod.BTN_NFXCF_COUNTER)
+            await bot._on_text(sub_nfxcf, None)  # type: ignore[arg-type]
+            self.assertIn("123", sub_nfxcf.effective_message.replies[0][0])
+
+            # Sub-Admin is denied Owner-only Manage Admins bottom button
+            sub_adm = _make_text_update(1002, tg_mod.BTN_MANAGE_ADMINS)
+            await bot._on_text(sub_adm, None)  # type: ignore[arg-type]
+            self.assertIn("Only the Bot Owner", sub_adm.effective_message.replies[0][0])
+
+            # Owner succeeds on Manage Admins bottom button
+            own_adm = _make_text_update(1001, tg_mod.BTN_MANAGE_ADMINS)
+            await bot._on_text(own_adm, None)  # type: ignore[arg-type]
+            self.assertIn("Admin Role Management", own_adm.effective_message.replies[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

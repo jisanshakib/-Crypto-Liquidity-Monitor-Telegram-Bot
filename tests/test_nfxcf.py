@@ -555,6 +555,220 @@ class TestNfxcfParticipantCounter(unittest.IsolatedAsyncioTestCase):
             adm_cbs = [b.callback_data for row in adm_kb.inline_keyboard for b in row]
             self.assertIn("nfxcf:count", adm_cbs)
 
+    async def test_nfxcf_hardened_persistence_bad_rpc_rejection_and_atomic_commit(self) -> None:
+        """Verify strict bad-data rejection, wrong-chain guard, non-list guard, boundary end_block, and atomic tx."""
+        from contextlib import asynccontextmanager
+        from bot.nfxcf_monitor import (
+            PostgresNfxcfStore,
+            ZERO_ADDRESS_20,
+            normalize_eth_address,
+            validate_nfxcf_mint_event,
+        )
+
+        # 1. Strict address & bad log rejection (never crashes or stores corrupted data)
+        self.assertEqual(
+            normalize_eth_address("  0x9B391C655E847033EE163A95D441B975ED23C553 "),
+            NFXCF_SANITY_RECIPIENT,
+        )
+        self.assertIsNone(normalize_eth_address("0x1234"))
+        self.assertIsNone(normalize_eth_address("not_hex"))
+
+        base_valid = {
+            "address": NFXCF_TOKEN_ADDRESS,
+            "topics": [
+                TOPIC_TRANSFER,
+                TOPIC_ZERO_ADDRESS,
+                encode_topic_address(NFXCF_SANITY_RECIPIENT),
+            ],
+            "data": _uint256_hex(96_825_099),
+            "transactionHash": NFXCF_SANITY_TX_HASH,
+            "logIndex": "0x1",
+            "blockNumber": hex(NFXCF_SANITY_BLOCK),
+        }
+        ts_iso = "2026-12-10T07:10:59+00:00"
+        self.assertIsNotNone(decode_nfxcf_mint_log(base_valid, ts_iso))
+        # Malformed / out-of-range / invalid logs must all return None cleanly
+        bad_logs: list[Any] = [
+            "not-a-dict",
+            dict(base_valid, removed=True),
+            dict(base_valid, data="0xZZZZ"),  # invalid hex
+            dict(base_valid, data="0x0"),  # zero amount
+            dict(base_valid, data="-100"),  # negative
+            dict(base_valid, topics=[TOPIC_TRANSFER, TOPIC_ZERO_ADDRESS, "0x" + "f" * 64]),  # non-zero upper bytes
+            dict(base_valid, topics=[TOPIC_TRANSFER, TOPIC_ZERO_ADDRESS, TOPIC_ZERO_ADDRESS]),  # zero recipient
+            dict(base_valid, transactionHash="0xshort"),  # bad tx_hash
+            dict(base_valid, logIndex="-1"),  # negative logIndex
+            dict(base_valid, blockNumber=hex(NFXCF_START_BLOCK - 5)),  # before event start block
+        ]
+        for bad in bad_logs:
+            self.assertIsNone(decode_nfxcf_mint_log(bad, ts_iso))
+        # Block beyond max_block bound rejected
+        self.assertIsNone(
+            decode_nfxcf_mint_log(base_valid, ts_iso, min_block=NFXCF_START_BLOCK, max_block=NFXCF_SANITY_BLOCK - 1)
+        )
+        # Direct event validator also rejects zero recipient
+        bad_ev = NfxcfMintEvent(
+            event_key=f"{NFXCF_SANITY_TX_HASH}:1",
+            tx_hash=NFXCF_SANITY_TX_HASH,
+            log_index=1,
+            block_number=NFXCF_SANITY_BLOCK,
+            block_timestamp=ts_iso,
+            recipient=ZERO_ADDRESS_20,
+            amount_raw=96_825_099,
+            amount_nfxcf=NFXCF_SANITY_AMOUNT,
+        )
+        self.assertIsNone(validate_nfxcf_mint_event(bad_ev))
+
+        # 2. Wrong chainId (e.g. BSC 0x38) MUST abort sync_once without mutating stored state
+        store = InMemoryNfxcfStore()
+        monitor = NfxcfParticipantMonitor(store=store, chunk_size=5000)
+
+        async def _wrong_chain_rpc(method: str, _params: list[Any], **_kw: Any) -> Any:
+            if method == "eth_chainId":
+                return "0x38"  # BSC!
+            return hex(NFXCF_START_BLOCK + 500)
+
+        monitor._rpc_pool.rpc_call = _wrong_chain_rpc  # type: ignore[method-assign]
+        with self.assertRaises(RPCError):
+            await monitor.sync_once(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+        self.assertEqual((await store.get_state()).last_scanned_block, NFXCF_START_BLOCK - 1)
+
+        # 3. Non-list eth_getLogs response MUST raise RPCError (never silently skip blocks!)
+        monitor._chain_verified_until = 0.0
+
+        async def _malformed_logs_rpc(method: str, _params: list[Any], **_kw: Any) -> Any:
+            if method == "eth_chainId":
+                return "0x1"
+            if method == "eth_blockNumber":
+                return hex(NFXCF_START_BLOCK + 500)
+            if method == "eth_getLogs":
+                return {"unexpected": "object"}  # Buggy RPC!
+            return None
+
+        monitor._rpc_pool.rpc_call = _malformed_logs_rpc  # type: ignore[method-assign]
+        with self.assertRaises(RPCError):
+            await monitor.sync_once(now_utc=datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc))
+        self.assertEqual((await store.get_state()).last_scanned_block, NFXCF_START_BLOCK - 1)
+
+        # 4. Premature end_block guard: server clock >= EVENT_END_UTC while safe_head is still <= EVENT_END_TS
+        async def _boundary_lag_rpc(method: str, params: list[Any], **_kw: Any) -> Any:
+            if method == "eth_chainId":
+                return "0x1"
+            if method == "eth_blockNumber":
+                return hex(NFXCF_START_BLOCK + 200)
+            if method == "eth_getBlockByNumber":
+                return {"timestamp": hex(EVENT_END_TS - 30)}  # Safe head hasn't crossed EVENT_END_TS yet!
+            if method == "eth_getLogs":
+                return []
+            return None
+
+        monitor._rpc_pool.rpc_call = _boundary_lag_rpc  # type: ignore[method-assign]
+        res_lag = await monitor.sync_once(now_utc=datetime(2027, 1, 30, 0, 0, 5, tzinfo=timezone.utc))
+        self.assertIsNone(res_lag["end_block"])  # MUST NOT lock end_block prematurely!
+        self.assertFalse((await store.get_state()).final_report_sent)
+
+        # 5. Atomic PostgresNfxcfStore.commit_chunk uses a single transaction & rolls back on failure
+        tx_committed = 0
+        tx_rolled_back = 0
+        persisted_rows: dict[str, Any] = {}
+        persisted_lsb = NFXCF_START_BLOCK - 1
+        fail_state_update = False
+
+        class _TxConn:
+            def __init__(self) -> None:
+                self._staged_rows: dict[str, Any] = {}
+                self._staged_lsb: Optional[int] = None
+
+            @asynccontextmanager
+            async def transaction(self) -> Any:
+                nonlocal tx_committed, tx_rolled_back, persisted_lsb
+                self._staged_rows = dict(persisted_rows)
+                self._staged_lsb = persisted_lsb
+                try:
+                    yield
+                    persisted_rows.clear()
+                    persisted_rows.update(self._staged_rows)
+                    persisted_lsb = self._staged_lsb
+                    tx_committed += 1
+                except Exception:
+                    tx_rolled_back += 1
+                    raise
+
+            async def execute(self, _sql: str, *_a: Any) -> str:
+                return "OK"
+
+            async def executemany(self, _sql: str, rows: list[tuple[Any, ...]]) -> None:
+                for r in rows:
+                    self._staged_rows.setdefault(r[0], r)
+
+            async def fetchrow(self, sql: str, *args: Any) -> Any:
+                if "UPDATE public.nfxcf_state" in sql:
+                    if fail_state_update:
+                        raise RuntimeError("Simulated mid-tx DB failure")
+                    self._staged_lsb = max(self._staged_lsb or 0, int(args[0]))
+                    return {
+                        "last_scanned_block": self._staged_lsb,
+                        "end_block": None,
+                        "last_milestone_alerted": 0,
+                        "last_daily_summary_date": None,
+                        "final_report_sent": False,
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                return None
+
+        class _FakeDb:
+            async def _run_with_retry(self, _op: str, fn: Any) -> Any:
+                return await fn(_TxConn())
+
+        pg_store = PostgresNfxcfStore(_FakeDb())
+        valid_ev = decode_nfxcf_mint_log(base_valid, ts_iso)
+        assert valid_ev is not None
+
+        # Simulate mid-transaction failure -> MUST roll back BOTH mints and last_scanned_block!
+        fail_state_update = True
+        with self.assertRaises(RuntimeError):
+            await pg_store.commit_chunk([valid_ev], last_scanned_block=NFXCF_SANITY_BLOCK)
+        self.assertEqual(tx_rolled_back, 1)
+        self.assertEqual(len(persisted_rows), 0)
+        self.assertEqual(persisted_lsb, NFXCF_START_BLOCK - 1)
+
+        # Retry succeeds atomically with in-batch duplicate deduped to 1 row
+        fail_state_update = False
+        cnt, st = await pg_store.commit_chunk([valid_ev, valid_ev], last_scanned_block=NFXCF_SANITY_BLOCK)
+        self.assertEqual(tx_committed, 1)
+        self.assertEqual(cnt, 1)
+        self.assertEqual(len(persisted_rows), 1)
+        self.assertEqual(st.last_scanned_block, NFXCF_SANITY_BLOCK)
+
+        # 6. Transient DB error in Telegram _render_nfxcf_view returns Bengali warning (not fake 0s!)
+        class _BrokenNfxcf:
+            async def get_metrics(self) -> Any:
+                raise RuntimeError("DB connection reset")
+
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=9001,
+            alert_chat_id=-100888,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        mem_db = InMemoryDatabase(admin_id=9001, alert_chat_id=-100888)
+        pe = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        w3 = Web3LiquidityMonitor(chains=settings.chains, db=mem_db, price_engine=pe, alert_callback=_noop)
+        tg_bot = TelegramAdminBot(
+            settings=settings,
+            db=mem_db,
+            monitor=w3,
+            watchdog=WatchdogSupervisor(db=mem_db),
+            nfxcf_monitor=_BrokenNfxcf(),
+        )
+        err_txt, _ = await tg_bot._render_nfxcf_view("count")
+        self.assertIn("লোড করা যায়নি", err_txt)
+        self.assertNotIn("0</b>", err_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,11 +23,13 @@ import html
 import logging
 import os
 import random
+import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 from bot.abis import TOPIC_TRANSFER
 from bot.cache import TTLCache
@@ -82,7 +84,13 @@ NFXCF_DAILY_SUMMARY_HOUR_DHAKA = 21  # 21:00 Asia/Dhaka
 
 # ERC-20 mint filter & balanceOf selector
 TOPIC_ZERO_ADDRESS = "0x0000000000000000000000000000000000000000000000000000000000000000"
+ZERO_ADDRESS_20 = "0x0000000000000000000000000000000000000000"
 SELECTOR_BALANCE_OF = "0x70a08231"
+UINT256_MAX = (1 << 256) - 1
+
+_HEX_ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
+_HEX_HASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
+_HEX_DATA_RE = re.compile(r"^0x[0-9a-f]+$")
 
 # Validation baseline (~block 26598340 on 2026-12-10)
 NFXCF_BASELINE_BLOCK = 26_598_340
@@ -192,37 +200,128 @@ class NfxcfDailyMetrics:
     overall: NfxcfMetrics = field(default_factory=NfxcfMetrics)
 
 
-def decode_nfxcf_mint_log(log: dict[str, Any], block_timestamp_iso: str) -> Optional[NfxcfMintEvent]:
-    """Decode an ERC-20 Transfer mint log strictly matching the nFXCF specification.
+def normalize_eth_address(raw: Any) -> Optional[str]:
+    """Validate and normalize an Ethereum address to lowercase `0x` + 40 hex chars."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if _HEX_ADDR_RE.match(cleaned):
+        return cleaned
+    return None
 
-    - Recipient = "0x" + topics[2][-40:]
-    - Amount = int(data, 16) / 1_000_000 (exact Decimal)
+
+def validate_nfxcf_mint_event(
+    ev: NfxcfMintEvent,
+    *,
+    min_block: int = NFXCF_START_BLOCK,
+    max_block: Optional[int] = None,
+) -> Optional[NfxcfMintEvent]:
+    """Validate & normalize an `NfxcfMintEvent` before persistence; return None if invalid."""
+    tx_hash = str(ev.tx_hash or "").strip().lower()
+    if not _HEX_HASH_RE.match(tx_hash):
+        return None
+    recipient = normalize_eth_address(ev.recipient)
+    if recipient is None or recipient == ZERO_ADDRESS_20:
+        return None
+    try:
+        log_index = int(ev.log_index)
+        block_number = int(ev.block_number)
+        amount_raw = int(ev.amount_raw)
+    except (TypeError, ValueError):
+        return None
+    if log_index < 0:
+        return None
+    if block_number < min_block:
+        return None
+    if max_block is not None and block_number > max_block:
+        return None
+    if amount_raw <= 0 or amount_raw > UINT256_MAX:
+        return None
+
+    canonical_key = f"{tx_hash}:{log_index}"
+    canonical_amount = Decimal(amount_raw) / Decimal("1000000")
+    ts_iso = _to_utc_dt(ev.block_timestamp).isoformat()
+    return NfxcfMintEvent(
+        event_key=canonical_key,
+        tx_hash=tx_hash,
+        log_index=log_index,
+        block_number=block_number,
+        block_timestamp=ts_iso,
+        recipient=recipient,
+        amount_raw=amount_raw,
+        amount_nfxcf=canonical_amount,
+    )
+
+
+def decode_nfxcf_mint_log(
+    log: dict[str, Any],
+    block_timestamp_iso: str,
+    *,
+    min_block: int = NFXCF_START_BLOCK,
+    max_block: Optional[int] = None,
+) -> Optional[NfxcfMintEvent]:
+    """Decode and strictly validate an ERC-20 Transfer mint log matching the nFXCF spec.
+
+    - Recipient = "0x" + topics[2][-40:] (validated 32-byte zero-padded address, non-zero)
+    - Amount = int(data, 16) / 1_000_000 (exact 6-decimal Decimal, > 0 and <= uint256)
     - Dedupe key = tx_hash + ":" + str(log_index)
+    - Block bounds enforced strictly: min_block <= block_number <= max_block
     """
+    if not isinstance(log, dict):
+        return None
     if log.get("removed"):
         return None
-    topics = log.get("topics") or []
-    if len(topics) < 3:
+    topics = log.get("topics")
+    if not isinstance(topics, (list, tuple)) or len(topics) < 3:
         return None
-    if str(topics[0]).lower() != TOPIC_TRANSFER:
+    if str(topics[0] or "").strip().lower() != TOPIC_TRANSFER:
         return None
-    if str(topics[1]).lower() != TOPIC_ZERO_ADDRESS:
+    if str(topics[1] or "").strip().lower() != TOPIC_ZERO_ADDRESS:
         return None
 
-    addr = str(log.get("address") or "").lower()
+    addr = normalize_eth_address(log.get("address"))
     if addr != NFXCF_TOKEN_ADDRESS:
         return None
 
-    raw_data = str(log.get("data") or "0x0")
-    amount_raw = int(raw_data, 16) if raw_data.startswith("0x") else int(raw_data or "0")
-    if amount_raw <= 0:
+    topic2 = str(topics[2] or "").strip().lower()
+    if not _HEX_HASH_RE.match(topic2) or topic2[2:26] != "0" * 24:
+        return None
+    recipient = "0x" + topic2[-40:]
+    if recipient == ZERO_ADDRESS_20:
         return None
 
-    recipient = "0x" + str(topics[2])[-40:].lower()
-    tx_hash = str(log.get("transactionHash") or "").lower()
-    log_index = parse_hex_int(log.get("logIndex", 0))
-    block_number = parse_hex_int(log.get("blockNumber", 0))
-    if not tx_hash:
+    raw_data = str(log.get("data") or "").strip().lower()
+    try:
+        if raw_data.startswith("0x"):
+            if not _HEX_DATA_RE.match(raw_data):
+                return None
+            amount_raw = int(raw_data, 16)
+        elif raw_data.isdigit():
+            amount_raw = int(raw_data, 10)
+        else:
+            return None
+    except ValueError:
+        return None
+    if amount_raw <= 0 or amount_raw > UINT256_MAX:
+        return None
+
+    tx_hash = str(log.get("transactionHash") or "").strip().lower()
+    if not _HEX_HASH_RE.match(tx_hash):
+        return None
+
+    try:
+        raw_log_idx = log.get("logIndex")
+        raw_blk = log.get("blockNumber")
+        if raw_log_idx is None or raw_blk is None:
+            return None
+        log_index = parse_hex_int(raw_log_idx)
+        block_number = parse_hex_int(raw_blk)
+    except (TypeError, ValueError):
+        return None
+
+    if log_index < 0 or block_number < min_block:
+        return None
+    if max_block is not None and block_number > max_block:
         return None
 
     amount_nfxcf = Decimal(amount_raw) / Decimal("1000000")
@@ -232,7 +331,7 @@ def decode_nfxcf_mint_log(log: dict[str, Any], block_timestamp_iso: str) -> Opti
         tx_hash=tx_hash,
         log_index=log_index,
         block_number=block_number,
-        block_timestamp=block_timestamp_iso,
+        block_timestamp=_to_utc_dt(block_timestamp_iso).isoformat(),
         recipient=recipient,
         amount_raw=amount_raw,
         amount_nfxcf=amount_nfxcf,
@@ -254,12 +353,12 @@ NFXCF_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS public.nfxcf_mint_events (
     event_key           TEXT PRIMARY KEY,
     tx_hash             TEXT NOT NULL,
-    log_index           INTEGER NOT NULL,
-    block_number        BIGINT NOT NULL,
+    log_index           INTEGER NOT NULL CHECK (log_index >= 0),
+    block_number        BIGINT NOT NULL CHECK (block_number >= 26531542),
     block_timestamp     TIMESTAMPTZ NOT NULL,
     recipient           TEXT NOT NULL,
-    amount_raw          NUMERIC(78, 0) NOT NULL,
-    amount_nfxcf        DOUBLE PRECISION NOT NULL,
+    amount_raw          NUMERIC(78, 0) NOT NULL CHECK (amount_raw > 0),
+    amount_nfxcf        DOUBLE PRECISION NOT NULL CHECK (amount_nfxcf > 0),
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -282,6 +381,48 @@ CREATE TABLE IF NOT EXISTS public.nfxcf_state (
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 """
+
+
+@asynccontextmanager
+async def _maybe_transaction(conn: Any) -> AsyncIterator[None]:
+    """Use an atomic PostgreSQL transaction when supported by `conn`."""
+    tx_fn = getattr(conn, "transaction", None)
+    if callable(tx_fn):
+        async with tx_fn():
+            yield
+    else:
+        yield
+
+
+def _row_to_nfxcf_state(row: Any) -> NfxcfState:
+    if row is None:
+        return NfxcfState()
+    lsb = row["last_scanned_block"]
+    eb = row["end_block"]
+    lm = row["last_milestone_alerted"]
+    upd = row["updated_at"]
+    return NfxcfState(
+        last_scanned_block=max(NFXCF_START_BLOCK - 1, int(lsb)) if lsb is not None else NFXCF_START_BLOCK - 1,
+        end_block=int(eb) if eb is not None else None,
+        last_milestone_alerted=max(0, int(lm)) if lm is not None else 0,
+        last_daily_summary_date=row["last_daily_summary_date"],
+        final_report_sent=bool(row["final_report_sent"]) if row["final_report_sent"] is not None else False,
+        updated_at=upd.isoformat() if isinstance(upd, datetime) else (str(upd) if upd else None),
+    )
+
+
+def _dedupe_and_validate_batch(
+    events: list[NfxcfMintEvent],
+    *,
+    max_block: Optional[int] = None,
+) -> list[NfxcfMintEvent]:
+    """Validate and deduplicate a batch of mint events by canonical `event_key`."""
+    deduped: dict[str, NfxcfMintEvent] = {}
+    for ev in events:
+        valid = validate_nfxcf_mint_event(ev, min_block=NFXCF_START_BLOCK, max_block=max_block)
+        if valid is not None and valid.event_key not in deduped:
+            deduped[valid.event_key] = valid
+    return list(deduped.values())
 
 
 class PostgresNfxcfStore:
@@ -321,18 +462,7 @@ class PostgresNfxcfStore:
                 """
             ),
         )
-        if row is None:
-            return NfxcfState()
-        return NfxcfState(
-            last_scanned_block=int(row["last_scanned_block"]),
-            end_block=int(row["end_block"]) if row["end_block"] is not None else None,
-            last_milestone_alerted=int(row["last_milestone_alerted"] or 0),
-            last_daily_summary_date=row["last_daily_summary_date"],
-            final_report_sent=bool(row["final_report_sent"]),
-            updated_at=row["updated_at"].isoformat()
-            if isinstance(row["updated_at"], datetime)
-            else (str(row["updated_at"]) if row["updated_at"] else None),
-        )
+        return _row_to_nfxcf_state(row)
 
     async def update_state(
         self,
@@ -347,27 +477,38 @@ class PostgresNfxcfStore:
         sets: list[str] = ["updated_at = NOW()"]
         args: list[Any] = []
         if last_scanned_block is not None:
-            args.append(int(last_scanned_block))
+            clamped_lsb = max(NFXCF_START_BLOCK - 1, int(last_scanned_block))
+            args.append(clamped_lsb)
             sets.append(f"last_scanned_block = GREATEST(last_scanned_block, ${len(args)})")
         if end_block is not None:
-            args.append(int(end_block))
-            sets.append(f"end_block = ${len(args)}")
+            eb_val = int(end_block)
+            if eb_val < NFXCF_START_BLOCK:
+                raise ValueError(f"Invalid nFXCF end_block {eb_val} (< {NFXCF_START_BLOCK})")
+            args.append(eb_val)
+            sets.append(f"end_block = COALESCE(end_block, ${len(args)})")
         if last_milestone_alerted is not None:
-            args.append(int(last_milestone_alerted))
+            args.append(max(0, int(last_milestone_alerted)))
             sets.append(f"last_milestone_alerted = GREATEST(last_milestone_alerted, ${len(args)})")
         if last_daily_summary_date is not None:
             args.append(str(last_daily_summary_date))
             sets.append(f"last_daily_summary_date = ${len(args)}")
         if final_report_sent is not None:
             args.append(bool(final_report_sent))
-            sets.append(f"final_report_sent = ${len(args)}")
+            sets.append(f"final_report_sent = (final_report_sent OR ${len(args)})")
 
-        sql = f"UPDATE public.nfxcf_state SET {', '.join(sets)} WHERE id = 1"
-        await self._db._run_with_retry("nfxcf_update_state", lambda c: c.execute(sql, *args))
-        return await self.get_state()
+        sql = f"""
+            UPDATE public.nfxcf_state
+            SET {', '.join(sets)}
+            WHERE id = 1
+            RETURNING last_scanned_block, end_block, last_milestone_alerted,
+                      last_daily_summary_date, final_report_sent, updated_at
+        """
+        row = await self._db._run_with_retry("nfxcf_update_state", lambda c: c.fetchrow(sql, *args))
+        return _row_to_nfxcf_state(row) if row is not None else await self.get_state()
 
     async def bulk_insert_mints(self, events: list[NfxcfMintEvent]) -> int:
-        if not events:
+        clean_events = _dedupe_and_validate_batch(events)
+        if not clean_events:
             return 0
         await self.ensure_schema()
         sql = """
@@ -381,20 +522,91 @@ class PostgresNfxcfStore:
         rows_args = [
             (
                 ev.event_key,
-                ev.tx_hash.lower(),
-                int(ev.log_index),
-                int(ev.block_number),
+                ev.tx_hash,
+                ev.log_index,
+                ev.block_number,
                 _to_utc_dt(ev.block_timestamp),
-                ev.recipient.lower(),
+                ev.recipient,
                 ev.amount_raw,
                 float(ev.amount_nfxcf),
             )
-            for ev in events
+            for ev in clean_events
         ]
-        await self._db._run_with_retry(
-            "nfxcf_bulk_insert_mints", lambda c: c.executemany(sql, rows_args)
-        )
-        return len(rows_args)
+
+        async def _op(conn: Any) -> int:
+            async with _maybe_transaction(conn):
+                await conn.executemany(sql, rows_args)
+            return len(rows_args)
+
+        return await self._db._run_with_retry("nfxcf_bulk_insert_mints", _op)
+
+    async def commit_chunk(
+        self,
+        events: list[NfxcfMintEvent],
+        *,
+        last_scanned_block: int,
+        end_block: Optional[int] = None,
+    ) -> tuple[int, NfxcfState]:
+        """Atomically persist a scanned chunk's mints AND advance `last_scanned_block` in one DB tx."""
+        clamped_lsb = max(NFXCF_START_BLOCK - 1, int(last_scanned_block))
+        clean_events = _dedupe_and_validate_batch(events, max_block=clamped_lsb)
+        if end_block is not None and int(end_block) < NFXCF_START_BLOCK:
+            raise ValueError(f"Invalid nFXCF end_block {end_block} (< {NFXCF_START_BLOCK})")
+        await self.ensure_schema()
+
+        insert_sql = """
+            INSERT INTO public.nfxcf_mint_events (
+                event_key, tx_hash, log_index, block_number, block_timestamp,
+                recipient, amount_raw, amount_nfxcf
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (event_key) DO NOTHING
+        """
+        rows_args = [
+            (
+                ev.event_key,
+                ev.tx_hash,
+                ev.log_index,
+                ev.block_number,
+                _to_utc_dt(ev.block_timestamp),
+                ev.recipient,
+                ev.amount_raw,
+                float(ev.amount_nfxcf),
+            )
+            for ev in clean_events
+        ]
+
+        if end_block is not None:
+            state_sql = """
+                UPDATE public.nfxcf_state
+                SET last_scanned_block = GREATEST(last_scanned_block, $1),
+                    end_block = COALESCE(end_block, $2),
+                    updated_at = NOW()
+                WHERE id = 1
+                RETURNING last_scanned_block, end_block, last_milestone_alerted,
+                          last_daily_summary_date, final_report_sent, updated_at
+            """
+            state_args: tuple[Any, ...] = (clamped_lsb, int(end_block))
+        else:
+            state_sql = """
+                UPDATE public.nfxcf_state
+                SET last_scanned_block = GREATEST(last_scanned_block, $1),
+                    updated_at = NOW()
+                WHERE id = 1
+                RETURNING last_scanned_block, end_block, last_milestone_alerted,
+                          last_daily_summary_date, final_report_sent, updated_at
+            """
+            state_args = (clamped_lsb,)
+
+        async def _tx_commit(conn: Any) -> tuple[int, NfxcfState]:
+            async with _maybe_transaction(conn):
+                if rows_args:
+                    await conn.executemany(insert_sql, rows_args)
+                row = await conn.fetchrow(state_sql, *state_args)
+                st = _row_to_nfxcf_state(row) if row is not None else NfxcfState(last_scanned_block=clamped_lsb)
+                return len(rows_args), st
+
+        return await self._db._run_with_retry("nfxcf_commit_chunk", _tx_commit)
 
     async def get_metrics(self, *, now_utc: Optional[datetime] = None) -> NfxcfMetrics:
         await self.ensure_schema()
@@ -535,28 +747,54 @@ class InMemoryNfxcfStore:
     ) -> NfxcfState:
         if last_scanned_block is not None:
             self._state.last_scanned_block = max(
-                self._state.last_scanned_block, int(last_scanned_block)
+                self._state.last_scanned_block,
+                max(NFXCF_START_BLOCK - 1, int(last_scanned_block)),
             )
         if end_block is not None:
-            self._state.end_block = int(end_block)
+            eb_val = int(end_block)
+            if eb_val < NFXCF_START_BLOCK:
+                raise ValueError(f"Invalid nFXCF end_block {eb_val} (< {NFXCF_START_BLOCK})")
+            if self._state.end_block is None:
+                self._state.end_block = eb_val
         if last_milestone_alerted is not None:
             self._state.last_milestone_alerted = max(
-                self._state.last_milestone_alerted, int(last_milestone_alerted)
+                self._state.last_milestone_alerted, max(0, int(last_milestone_alerted))
             )
         if last_daily_summary_date is not None:
             self._state.last_daily_summary_date = str(last_daily_summary_date)
         if final_report_sent is not None:
-            self._state.final_report_sent = bool(final_report_sent)
+            self._state.final_report_sent = self._state.final_report_sent or bool(final_report_sent)
         self._state.updated_at = utc_now_iso()
         return await self.get_state()
 
     async def bulk_insert_mints(self, events: list[NfxcfMintEvent]) -> int:
+        clean_events = _dedupe_and_validate_batch(events)
         inserted = 0
-        for ev in events:
+        for ev in clean_events:
             if ev.event_key not in self._events:
                 self._events[ev.event_key] = ev
                 inserted += 1
         return inserted
+
+    async def commit_chunk(
+        self,
+        events: list[NfxcfMintEvent],
+        *,
+        last_scanned_block: int,
+        end_block: Optional[int] = None,
+    ) -> tuple[int, NfxcfState]:
+        """Atomically persist validated chunk events and advance `last_scanned_block`."""
+        clamped_lsb = max(NFXCF_START_BLOCK - 1, int(last_scanned_block))
+        if end_block is not None and int(end_block) < NFXCF_START_BLOCK:
+            raise ValueError(f"Invalid nFXCF end_block {end_block} (< {NFXCF_START_BLOCK})")
+        clean_events = _dedupe_and_validate_batch(events, max_block=clamped_lsb)
+        inserted = 0
+        for ev in clean_events:
+            if ev.event_key not in self._events:
+                self._events[ev.event_key] = ev
+                inserted += 1
+        st = await self.update_state(last_scanned_block=clamped_lsb, end_block=end_block)
+        return inserted, st
 
     async def get_metrics(self, *, now_utc: Optional[datetime] = None) -> NfxcfMetrics:
         events = list(self._events.values())
@@ -841,6 +1079,7 @@ class NfxcfParticipantMonitor:
 
         self._block_ts_cache: TTLCache[int, int] = TTLCache(max_size=2000, ttl_seconds=7200.0)
         self._balance_cache: TTLCache[str, Decimal] = TTLCache(max_size=2000, ttl_seconds=900.0)
+        self._chain_verified_until: float = 0.0
         self._scan_lock = asyncio.Lock()
 
     def set_scheduled_send_callback(self, cb: ScheduledSendCallback) -> None:
@@ -863,11 +1102,36 @@ class NfxcfParticipantMonitor:
         return self._rpc_pool.get_health_summary()
 
     # -------------------------------------------------------------------------
-    # Read-Only Ethereum JSON-RPC Helpers
+    # Read-Only Ethereum JSON-RPC Helpers (With Chain & Payload Consistency Checks)
     # -------------------------------------------------------------------------
+    async def _verify_mainnet_chain_id(self) -> None:
+        """Verify the responding RPC endpoint is Ethereum Mainnet (chainId = 1)."""
+        now = time.monotonic()
+        if now < self._chain_verified_until:
+            return
+        res = await self._rpc_pool.rpc_call("eth_chainId", [])
+        if res is not None:
+            try:
+                chain_id = parse_hex_int(res)
+            except (TypeError, ValueError) as exc:
+                raise RPCError(f"Invalid eth_chainId response: {res!r}") from exc
+            if chain_id != NFXCF_CHAIN_ID:
+                raise RPCError(
+                    f"Wrong chainId for nFXCF monitor: expected {NFXCF_CHAIN_ID} (Ethereum Mainnet), got {chain_id}"
+                )
+        self._chain_verified_until = now + 3600.0
+
     async def get_latest_block(self) -> int:
         res = await self._rpc_pool.rpc_call("eth_blockNumber", [])
-        return parse_hex_int(res)
+        if res is None:
+            raise RPCError("eth_blockNumber returned null/empty response")
+        try:
+            blk = parse_hex_int(res)
+        except (TypeError, ValueError) as exc:
+            raise RPCError(f"Malformed eth_blockNumber response: {res!r}") from exc
+        if blk <= 0:
+            raise RPCError(f"Invalid non-positive eth_blockNumber: {blk}")
+        return blk
 
     async def get_block_timestamp(self, block_number: int) -> int:
         blk_num = max(0, int(block_number))
@@ -876,7 +1140,12 @@ class NfxcfParticipantMonitor:
             return cached
         blk = await self._rpc_pool.rpc_call("eth_getBlockByNumber", [hex(blk_num), False])
         if isinstance(blk, dict) and blk.get("timestamp") is not None:
-            ts = parse_hex_int(blk["timestamp"])
+            try:
+                ts = parse_hex_int(blk["timestamp"])
+            except (TypeError, ValueError) as exc:
+                raise RPCError(f"Block {blk_num} returned malformed timestamp") from exc
+            if ts <= 0:
+                raise RPCError(f"Block {blk_num} returned non-positive timestamp {ts}")
             return self._block_ts_cache.set(blk_num, ts)
         raise RPCError(f"Block {blk_num} missing timestamp")
 
@@ -884,7 +1153,7 @@ class NfxcfParticipantMonitor:
         self, target_timestamp: int, *, low_block: int = NFXCF_START_BLOCK, high_block: int
     ) -> int:
         """Binary-search exact Ethereum block whose timestamp <= `target_timestamp`."""
-        lo = max(1, int(low_block))
+        lo = max(NFXCF_START_BLOCK, int(low_block))
         hi = max(lo, int(high_block))
         best = lo
 
@@ -911,9 +1180,17 @@ class NfxcfParticipantMonitor:
         end_blk: int,
         *,
         _depth: int = 0,
-        max_split_depth: int = 5,
+        max_split_depth: int = 8,
     ) -> list[dict[str, Any]]:
-        """Fetch nFXCF mint Transfer logs with automatic midpoint split on range/limit/timeout errors."""
+        """Fetch nFXCF mint Transfer logs with strict range checks & adaptive midpoint splitting."""
+        if start_blk < NFXCF_START_BLOCK or end_blk < start_blk:
+            raise ValueError(
+                f"Invalid nFXCF eth_getLogs block range [{start_blk}, {end_blk}] (min={NFXCF_START_BLOCK})"
+            )
+        if (end_blk - start_blk + 1) > NFXCF_MAX_CHUNK_BLOCKS:
+            raise ValueError(
+                f"nFXCF eth_getLogs chunk exceeds max {NFXCF_MAX_CHUNK_BLOCKS} blocks: {end_blk - start_blk + 1}"
+            )
         log_filter = {
             "fromBlock": hex(start_blk),
             "toBlock": hex(end_blk),
@@ -922,11 +1199,15 @@ class NfxcfParticipantMonitor:
         }
         try:
             logs = await self._rpc_pool.rpc_call("eth_getLogs", [log_filter])
-            return logs if isinstance(logs, list) else []
+            if not isinstance(logs, list):
+                raise RPCError(
+                    f"Malformed eth_getLogs response type ({type(logs).__name__}) for [{start_blk}, {end_blk}]"
+                )
+            return logs
         except (RPCError, asyncio.TimeoutError) as exc:
             msg = "timeout" if isinstance(exc, asyncio.TimeoutError) else str(exc).lower()
             span = end_blk - start_blk
-            should_split = _depth < max_split_depth and span >= 200 and any(
+            should_split = _depth < max_split_depth and span >= 20 and any(
                 k in msg
                 for k in (
                     "range",
@@ -937,6 +1218,15 @@ class NfxcfParticipantMonitor:
                     "max block",
                     "more than",
                     "response size",
+                    "payload",
+                    "too large",
+                    "413",
+                    "429",
+                    "rate limit",
+                    "500",
+                    "502",
+                    "503",
+                    "504",
                     "timeout",
                     "timed out",
                     "deadline",
@@ -1038,25 +1328,36 @@ class NfxcfParticipantMonitor:
                 }
 
             was_initial_backfill = state.last_scanned_block < NFXCF_START_BLOCK
+            await self._verify_mainnet_chain_id()
             latest_block = await self.get_latest_block()
+            if state.last_scanned_block >= NFXCF_START_BLOCK and latest_block < (
+                state.last_scanned_block - 1000
+            ):
+                raise RPCError(
+                    f"Lagging/inconsistent Ethereum head {latest_block} behind stored cursor {state.last_scanned_block}"
+                )
             safe_head = max(0, latest_block - NFXCF_REORG_CONFIRMATIONS)
 
             # Determine exact upper bound: `current_block - 12`, capped at last block <= EVENT_END_UTC
             end_block = state.end_block
             if cur_utc >= EVENT_END_UTC:
                 if end_block is None and safe_head >= NFXCF_START_BLOCK:
-                    end_block = await self.find_last_block_at_or_before(
-                        EVENT_END_TS,
-                        low_block=max(NFXCF_START_BLOCK, state.last_scanned_block),
-                        high_block=safe_head,
-                    )
-                    state = await self._store.update_state(end_block=end_block)
+                    # Only lock end_block once safe_head has genuinely passed EVENT_END_TS on-chain!
+                    safe_head_ts = await self.get_block_timestamp(safe_head)
+                    if safe_head_ts > EVENT_END_TS:
+                        end_block = await self.find_last_block_at_or_before(
+                            EVENT_END_TS,
+                            low_block=max(NFXCF_START_BLOCK, state.last_scanned_block),
+                            high_block=safe_head,
+                        )
+                        state = await self._store.update_state(end_block=end_block)
                 target_head = min(safe_head, end_block) if end_block is not None else safe_head
             else:
                 target_head = safe_head
 
             chunks_scanned = 0
             new_mints = 0
+            rejected_logs = 0
             scan_cursor = max(NFXCF_START_BLOCK, state.last_scanned_block + 1)
 
             while scan_cursor <= target_head and chunks_scanned < self._max_chunks_per_cycle:
@@ -1066,27 +1367,59 @@ class NfxcfParticipantMonitor:
                 decoded_events: list[NfxcfMintEvent] = []
                 if raw_logs:
                     start_ts, end_ts = await self._estimate_chunk_timestamps(scan_cursor, chunk_end)
+                    straddles_end = end_ts >= EVENT_END_TS
                     span_blks = max(1, chunk_end - scan_cursor)
                     span_secs = max(0, end_ts - start_ts)
                     for log in raw_logs:
-                        blk = parse_hex_int(log.get("blockNumber", scan_cursor))
-                        ratio = max(0.0, min(1.0, (blk - scan_cursor) / span_blks))
-                        est_ts = int(start_ts + ratio * span_secs)
+                        if not isinstance(log, dict):
+                            rejected_logs += 1
+                            continue
+                        try:
+                            blk = parse_hex_int(log.get("blockNumber"))
+                        except (TypeError, ValueError):
+                            rejected_logs += 1
+                            continue
+                        if blk < scan_cursor or blk > chunk_end:
+                            rejected_logs += 1
+                            continue
+                        if straddles_end:
+                            try:
+                                est_ts = await self.get_block_timestamp(blk)
+                            except Exception:
+                                ratio = max(0.0, min(1.0, (blk - scan_cursor) / span_blks))
+                                est_ts = int(start_ts + ratio * span_secs)
+                        else:
+                            ratio = max(0.0, min(1.0, (blk - scan_cursor) / span_blks))
+                            est_ts = int(start_ts + ratio * span_secs)
                         # Strictly ignore any log after EVENT_END_TS
                         if est_ts > EVENT_END_TS:
                             continue
                         ts_iso = datetime.fromtimestamp(est_ts, tz=timezone.utc).isoformat()
-                        ev = decode_nfxcf_mint_log(log, ts_iso)
+                        ev = decode_nfxcf_mint_log(
+                            log,
+                            ts_iso,
+                            min_block=scan_cursor,
+                            max_block=chunk_end,
+                        )
                         if ev is not None:
                             decoded_events.append(ev)
+                        else:
+                            rejected_logs += 1
 
-                if decoded_events:
-                    new_mints += await self._store.bulk_insert_mints(decoded_events)
-
-                # Persist progress incrementally after EVERY chunk so work is never lost
-                state = await self._store.update_state(last_scanned_block=chunk_end)
+                # Atomically persist chunk mints + advance last_scanned_block in one transaction!
+                inserted_chunk, state = await self._store.commit_chunk(
+                    decoded_events,
+                    last_scanned_block=chunk_end,
+                )
+                new_mints += inserted_chunk
                 chunks_scanned += 1
                 scan_cursor = chunk_end + 1
+
+            if rejected_logs > 0:
+                logger.warning(
+                    "Ignored malformed or out-of-range nFXCF logs during scan",
+                    extra={"ctx": {"rejected_logs": rejected_logs}},
+                )
 
             caught_up = state.last_scanned_block >= target_head
             await self._evaluate_scheduled_notifications(
@@ -1100,6 +1433,7 @@ class NfxcfParticipantMonitor:
                 "status": "caught_up" if caught_up else "backfilling",
                 "chunks_scanned": chunks_scanned,
                 "new_mints": new_mints,
+                "rejected_logs": rejected_logs,
                 "last_scanned_block": state.last_scanned_block,
                 "target_head": target_head,
                 "end_block": state.end_block,

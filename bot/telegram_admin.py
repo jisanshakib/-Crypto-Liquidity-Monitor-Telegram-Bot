@@ -36,7 +36,13 @@ from bot.watchdog import HeartbeatCallback, WatchdogSupervisor
 from bot.web3_monitor import Web3LiquidityMonitor, is_valid_evm_address, normalize_address
 
 try:
-    from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+    from telegram import (
+        InlineKeyboardButton,
+        InlineKeyboardMarkup,
+        KeyboardButton,
+        ReplyKeyboardMarkup,
+        Update,
+    )
     from telegram.constants import ParseMode
     from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
     from telegram.ext import (
@@ -50,6 +56,8 @@ try:
 except ImportError:  # pragma: no cover - allows importing formatters/gating in minimal test envs
     InlineKeyboardButton = None  # type: ignore[assignment]
     InlineKeyboardMarkup = None  # type: ignore[assignment]
+    KeyboardButton = None  # type: ignore[assignment]
+    ReplyKeyboardMarkup = None  # type: ignore[assignment]
     Update = None  # type: ignore[assignment]
     ParseMode = None  # type: ignore[assignment]
 
@@ -78,6 +86,18 @@ logger = logging.getLogger("bot.telegram_admin")
 
 WATCHLIST_PAGE_SIZE = 6
 BROADCAST_CONCURRENCY = 15
+
+# Canonical Bottom Reply Keyboard Button Labels (Single Source of Truth)
+BTN_TOKENS_HUB = "💧 Liquidity & Tokens"
+BTN_WALLETS_HUB = "🎯 Target Wallets"
+BTN_SETTINGS_HUB = "⚙️ Alerts & Settings"
+BTN_SYSTEM_HEALTH = "🩺 System Health"
+BTN_NFXCF_COUNTER = "📊 nFXCF Counter"
+BTN_MANAGE_ADMINS = "👑 Manage Admins"
+BTN_MAIN_MENU = "🏠 Main Menu"
+BTN_PUBLIC_PAUSE = "🔕 Pause Alerts"
+BTN_PUBLIC_RESUME = "🔔 Resume Alerts"
+BTN_PUBLIC_STATUS = "🔄 My Alert Status"
 BROADCAST_BATCH_SIZE = 20
 BROADCAST_PACING_SECONDS = 0.04
 SYNC_BROADCAST_THRESHOLD = 25
@@ -1104,13 +1124,48 @@ class TelegramAdminBot:
         )
 
     # -------------------------------------------------------------------------
-    # Menu Builders (Role-Aware Structured Inline Keyboard Grids)
+    # Menu Builders (Bottom Reply Keyboards + Inline Sub-Menu Grids)
     # -------------------------------------------------------------------------
     @staticmethod
     def _chunk_buttons(buttons: list[Any], cols: int = 2) -> list[list[Any]]:
-        """Arrange inline buttons into balanced rows of at most `cols` columns."""
+        """Arrange buttons into balanced rows of at most `cols` columns."""
         step = max(1, int(cols))
         return [buttons[i : i + step] for i in range(0, len(buttons), step)]
+
+    def _admin_reply_keyboard(self, *, is_owner: bool) -> Any:
+        """Persistent docked bottom Reply Keyboard for Owner & Delegated Admins."""
+        if ReplyKeyboardMarkup is None:
+            return None
+        mk_btn = KeyboardButton if KeyboardButton is not None else (lambda label: label)
+        rows: list[list[Any]] = [
+            [mk_btn(BTN_TOKENS_HUB), mk_btn(BTN_WALLETS_HUB)],
+            [mk_btn(BTN_SETTINGS_HUB), mk_btn(BTN_SYSTEM_HEALTH)],
+        ]
+        admin_tools_row: list[Any] = []
+        if self._nfxcf_monitor is not None:
+            admin_tools_row.append(mk_btn(BTN_NFXCF_COUNTER))
+        if is_owner:
+            admin_tools_row.append(mk_btn(BTN_MANAGE_ADMINS))
+        if admin_tools_row:
+            rows.append(admin_tools_row)
+        return ReplyKeyboardMarkup(
+            rows,
+            resize_keyboard=True,
+            is_persistent=True,
+        )
+
+    def _public_reply_keyboard(self, *, is_active: bool) -> Any:
+        """Persistent docked bottom Reply Keyboard for regular public DM subscribers."""
+        if ReplyKeyboardMarkup is None:
+            return None
+        mk_btn = KeyboardButton if KeyboardButton is not None else (lambda label: label)
+        toggle_label = BTN_PUBLIC_PAUSE if is_active else BTN_PUBLIC_RESUME
+        rows = [[mk_btn(toggle_label), mk_btn(BTN_PUBLIC_STATUS)]]
+        return ReplyKeyboardMarkup(
+            rows,
+            resize_keyboard=True,
+            is_persistent=True,
+        )
 
     def _main_menu_keyboard(self, *, is_owner: bool) -> Any:
         rows: list[list[Any]] = [
@@ -1336,8 +1391,11 @@ class TelegramAdminBot:
     # Command Handlers
     # -------------------------------------------------------------------------
     async def _cmd_start(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_message is None:
+            return
         user = update.effective_user
         uid = user.id if user else None
+        parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
 
         # Always register/reactivate private DM users for inbox alerts
         await self._register_dm_subscriber(update, is_active=True)
@@ -1349,35 +1407,46 @@ class TelegramAdminBot:
             text = await self._render_main_menu_text(is_owner=owner)
             await update.effective_message.reply_text(
                 text=text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=self._main_menu_keyboard(is_owner=owner),
+                parse_mode=parse_mode,
+                reply_markup=self._admin_reply_keyboard(is_owner=owner),
             )
             return
 
-        # Regular user welcome & opt-in confirmation
+        # Regular user welcome & opt-in confirmation with docked bottom Reply Keyboard
         first_name = getattr(user, "first_name", None) if user else None
         text = await self._render_public_user_text(first_name, is_active=True)
         await update.effective_message.reply_text(
             text=text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=self._public_user_keyboard(is_active=True),
+            parse_mode=parse_mode,
+            reply_markup=self._public_reply_keyboard(is_active=True),
         )
 
     async def _cmd_stop(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if update.effective_message is None:
+            return
         user = update.effective_user
+        uid = user.id if user else None
         chat = update.effective_chat
+        parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
         if chat is not None and getattr(chat, "type", "private") == "private":
             await self._register_dm_subscriber(update, is_active=False)
         first_name = getattr(user, "first_name", None) if user else None
         text = await self._render_public_user_text(first_name, is_active=False)
+        kb = (
+            self._admin_reply_keyboard(is_owner=self.is_owner(uid))
+            if await self.is_admin(uid)
+            else self._public_reply_keyboard(is_active=False)
+        )
         await update.effective_message.reply_text(
             text=text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=self._public_user_keyboard(is_active=False),
+            parse_mode=parse_mode,
+            reply_markup=kb,
         )
 
     async def _cmd_admin(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._deny_if_not_admin(update):
+            return
+        if update.effective_message is None:
             return
         uid = int(update.effective_user.id)
         self._flows.pop(uid, None)
@@ -1385,8 +1454,8 @@ class TelegramAdminBot:
         text = await self._render_main_menu_text(is_owner=owner)
         await update.effective_message.reply_text(
             text=text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=self._main_menu_keyboard(is_owner=owner),
+            parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
+            reply_markup=self._admin_reply_keyboard(is_owner=owner),
         )
 
     async def _cmd_live(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1515,14 +1584,25 @@ class TelegramAdminBot:
                 "চালু করতে <code>NFXCF_ENABLED=true</code> সেট করুন।",
                 None,
             )
-        if view == "today":
-            daily = await self._nfxcf_monitor.get_daily_metrics()
-            return format_nfxcf_today_bn(daily), self._nfxcf_nav_keyboard("today")
-        if view == "reward":
+        try:
+            if view == "today":
+                daily = await self._nfxcf_monitor.get_daily_metrics()
+                return format_nfxcf_today_bn(daily), self._nfxcf_nav_keyboard("today")
+            if view == "reward":
+                metrics = await self._nfxcf_monitor.get_metrics()
+                return format_nfxcf_reward_bn(metrics), self._nfxcf_nav_keyboard("reward")
             metrics = await self._nfxcf_monitor.get_metrics()
-            return format_nfxcf_reward_bn(metrics), self._nfxcf_nav_keyboard("reward")
-        metrics = await self._nfxcf_monitor.get_metrics()
-        return format_nfxcf_count_bn(metrics), self._nfxcf_nav_keyboard("count")
+            return format_nfxcf_count_bn(metrics), self._nfxcf_nav_keyboard("count")
+        except Exception as exc:
+            logger.warning(
+                "Failed to load nFXCF metrics from store",
+                extra={"ctx": {"view": view, "error": str(exc)[:140]}},
+            )
+            return (
+                "⚠️ <b>nFXCF ডেটা এই মুহূর্তে লোড করা যায়নি।</b>\n"
+                "ডেটাবেস সাময়িকভাবে ব্যস্ত আছে; অনুগ্রহ করে কিছুক্ষণ পর আবার চেষ্টা করুন।",
+                self._nfxcf_nav_keyboard(view if view in ("count", "today", "reward", "help") else "count"),
+            )
 
     async def _cmd_nfxcf_count(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._deny_if_not_admin(update):
@@ -2946,12 +3026,138 @@ class TelegramAdminBot:
             return
 
     # -------------------------------------------------------------------------
-    # Free-Text Input Handler for Active Admin/Owner Flows
+    # Bottom Reply Keyboard Router & Free-Text Input Handler
     # -------------------------------------------------------------------------
+    async def _handle_reply_keyboard_button(self, update: Any, text: str) -> bool:
+        """Route bottom ReplyKeyboardMarkup button presses cleanly with strict role checks."""
+        if update.effective_message is None:
+            return False
+        parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
+        user = update.effective_user
+        uid = int(user.id) if user is not None else None
+
+        # 1. Public user subscription buttons (available to any user)
+        if text in (BTN_PUBLIC_PAUSE, "🔕 Pause Liquidity Alerts"):
+            chat = update.effective_chat
+            if chat is not None and getattr(chat, "type", "private") == "private":
+                await self._register_dm_subscriber(update, is_active=False)
+            first_name = getattr(user, "first_name", None) if user else None
+            msg_text = await self._render_public_user_text(first_name, is_active=False)
+            await update.effective_message.reply_text(
+                text=msg_text,
+                parse_mode=parse_mode,
+                reply_markup=self._public_reply_keyboard(is_active=False),
+                disable_web_page_preview=True,
+            )
+            return True
+
+        if text in (BTN_PUBLIC_RESUME, "🔔 Resume Liquidity Alerts"):
+            chat = update.effective_chat
+            if chat is not None and getattr(chat, "type", "private") == "private":
+                await self._register_dm_subscriber(update, is_active=True)
+            first_name = getattr(user, "first_name", None) if user else None
+            msg_text = await self._render_public_user_text(first_name, is_active=True)
+            await update.effective_message.reply_text(
+                text=msg_text,
+                parse_mode=parse_mode,
+                reply_markup=self._public_reply_keyboard(is_active=True),
+                disable_web_page_preview=True,
+            )
+            return True
+
+        if text in (BTN_PUBLIC_STATUS, "🔄 Refresh Status"):
+            chat = update.effective_chat
+            is_active = True
+            if chat is not None:
+                try:
+                    existing = await self._db.get_bot_user(chat.id)
+                    if existing is not None:
+                        is_active = bool(existing.is_active)
+                except Exception:
+                    pass
+            first_name = getattr(user, "first_name", None) if user else None
+            msg_text = await self._render_public_user_text(first_name, is_active=is_active)
+            await update.effective_message.reply_text(
+                text=msg_text,
+                parse_mode=parse_mode,
+                reply_markup=self._public_reply_keyboard(is_active=is_active),
+                disable_web_page_preview=True,
+            )
+            return True
+
+        # 2. Owner-only bottom button
+        if text == BTN_MANAGE_ADMINS:
+            if await self._deny_if_not_owner(update):
+                return True
+            if uid is not None:
+                self._flows.pop(uid, None)
+            view_text, kb = await self._build_admin_management_view()
+            await update.effective_message.reply_text(
+                text=view_text,
+                parse_mode=parse_mode,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+            return True
+
+        # 3. Admin-only (Owner + Delegated Sub-Admin) bottom navigation buttons
+        admin_button_views = {
+            BTN_TOKENS_HUB: "tokens",
+            BTN_WALLETS_HUB: "wallets",
+            BTN_SETTINGS_HUB: "settings",
+            BTN_SYSTEM_HEALTH: "health",
+            BTN_NFXCF_COUNTER: "nfxcf",
+            BTN_MAIN_MENU: "home",
+        }
+        target_view = admin_button_views.get(text)
+        if target_view is None:
+            return False
+
+        if await self._deny_if_not_admin(update):
+            return True
+        assert uid is not None
+        self._flows.pop(uid, None)
+
+        if target_view == "home":
+            owner = self.is_owner(uid)
+            view_text = await self._render_main_menu_text(is_owner=owner)
+            await update.effective_message.reply_text(
+                text=view_text,
+                parse_mode=parse_mode,
+                reply_markup=self._admin_reply_keyboard(is_owner=owner),
+                disable_web_page_preview=True,
+            )
+            return True
+
+        if target_view == "tokens":
+            view_text, kb = await self._build_tokens_hub_view()
+        elif target_view == "wallets":
+            view_text, kb = await self._build_wallets_hub_view()
+        elif target_view == "settings":
+            view_text, kb = await self._build_settings_view()
+        elif target_view == "health":
+            view_text, kb = await self._build_health_view()
+        else:
+            view_text, kb = await self._render_nfxcf_view("count")
+
+        await update.effective_message.reply_text(
+            text=view_text,
+            parse_mode=parse_mode,
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+        return True
+
     async def _on_text(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
-        if user is None:
+        if user is None or update.effective_message is None:
             return
+        text = (update.effective_message.text or "").strip()
+
+        # Route bottom Reply Keyboard button taps before active input flows
+        if text and await self._handle_reply_keyboard_button(update, text):
+            return
+
         uid = int(user.id)
         flow = self._flows.get(uid)
         if flow is None:
@@ -2965,8 +3171,6 @@ class TelegramAdminBot:
         elif await self._deny_if_not_admin(update):
             self._flows.pop(uid, None)
             return
-
-        text = (update.effective_message.text or "").strip()
 
         if flow.mode == "add_admin":
             tokens_in = text.split(maxsplit=1)

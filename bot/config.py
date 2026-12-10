@@ -497,6 +497,7 @@ class Settings:
     default_wallet_min_usd: float = 500.0
     priority_outgoing_enabled: bool = True
     priority_outgoing_min_usd: float = 500.0
+    public_notifications_enabled: bool = True
     port: int = 8080
     host: str = "0.0.0.0"
 
@@ -597,9 +598,13 @@ class Settings:
             database_url=database_url,
             default_min_usd=_parse_float_env("DEFAULT_MIN_USD", 1000.0),
             default_wallet_min_usd=_parse_float_env("DEFAULT_WALLET_MIN_USD", 500.0),
-            priority_outgoing_enabled=os.getenv("PRIORITY_OUTGOING_ENABLED", "true").lower()
+            priority_outgoing_enabled=os.getenv("PRIORITY_OUTGOING_ENABLED", "true").strip().lower()
             in ("1", "true", "yes"),
             priority_outgoing_min_usd=_parse_float_env("PRIORITY_OUTGOING_MIN_USD", 500.0),
+            public_notifications_enabled=os.getenv("PUBLIC_NOTIFICATIONS_ENABLED", "true")
+            .strip()
+            .lower()
+            in ("1", "true", "yes"),
             port=_parse_int_env("PORT", 8080),
             host=os.getenv("HOST", "0.0.0.0").strip() or "0.0.0.0",
             db_pool_min_size=_parse_int_env("DB_POOL_MIN_SIZE", 1),
@@ -616,7 +621,9 @@ class Settings:
             rpc_cooldown_seconds=_parse_float_env("RPC_COOLDOWN_SECONDS", 30.0),
             max_catchup_blocks=_parse_int_env("MAX_CATCHUP_BLOCKS", 2000),
             confirmation_blocks=max(0, _parse_int_env("CONFIRMATION_BLOCKS", 0)),
-            reserve_delta_fallback_enabled=os.getenv("RESERVE_DELTA_FALLBACK", "true").lower()
+            reserve_delta_fallback_enabled=os.getenv("RESERVE_DELTA_FALLBACK", "true")
+            .strip()
+            .lower()
             in ("1", "true", "yes"),
             price_cache_ttl_seconds=_parse_float_env("PRICE_CACHE_TTL_SECONDS", 60.0),
             coingecko_api_key=os.getenv("COINGECKO_API_KEY", "").strip() or None,

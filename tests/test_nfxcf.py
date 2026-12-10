@@ -423,6 +423,138 @@ class TestNfxcfParticipantCounter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await db.list_watched_wallets(), [])
         self.assertEqual(await db.list_chain_cursors(), {})
 
+    async def test_nfxcf_strictly_admin_only_commands_callbacks_and_keyboard(self) -> None:
+        from unittest.mock import patch
+
+        import bot.telegram_admin as tg_mod
+
+        store = InMemoryNfxcfStore()
+        monitor = NfxcfParticipantMonitor(store=store)
+        await store.bulk_insert_mints(
+            [
+                NfxcfMintEvent(
+                    event_key=f"{NFXCF_SANITY_TX_HASH}:0",
+                    tx_hash=NFXCF_SANITY_TX_HASH,
+                    log_index=0,
+                    block_number=NFXCF_SANITY_BLOCK,
+                    block_timestamp=datetime.now(timezone.utc).isoformat(),
+                    recipient=NFXCF_SANITY_RECIPIENT,
+                    amount_raw=96_825_099,
+                    amount_nfxcf=NFXCF_SANITY_AMOUNT,
+                )
+            ]
+        )
+        await store.update_state(last_scanned_block=NFXCF_SANITY_BLOCK)
+
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=9001,
+            alert_chat_id=-100888,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        db = InMemoryDatabase(admin_id=9001, alert_chat_id=-100888)
+        await db.add_bot_admin(user_id=9002, label="SubAdmin", added_by=9001)
+        await db.upsert_bot_user(chat_id=7777, username="public_user", first_name="Pub", is_active=True)
+        pe = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        w3 = Web3LiquidityMonitor(chains=settings.chains, db=db, price_engine=pe, alert_callback=_noop)
+        bot = TelegramAdminBot(
+            settings=settings,
+            db=db,
+            monitor=w3,
+            watchdog=WatchdogSupervisor(db=db),
+            nfxcf_monitor=monitor,
+        )
+        await bot.refresh_admin_cache()
+
+        class _FakeMsg:
+            def __init__(self) -> None:
+                self.replies: list[str] = []
+
+            async def reply_text(self, text: str = "", **_kw: Any) -> None:
+                self.replies.append(text)
+
+        class _FakeUser:
+            def __init__(self, uid: int) -> None:
+                self.id = uid
+
+        class _FakeQuery:
+            def __init__(self, data: str) -> None:
+                self.data = data
+                self.answered: list[str] = []
+                self.edits: list[str] = []
+
+            async def answer(self, text: str = "", **_kw: Any) -> None:
+                self.answered.append(text)
+
+            async def edit_message_text(self, text: str = "", **_kw: Any) -> None:
+                self.edits.append(text)
+
+        class _FakeUpdate:
+            def __init__(self, uid: int, query: Any = None) -> None:
+                self.effective_user = _FakeUser(uid)
+                self.effective_message = _FakeMsg()
+                self.callback_query = query
+
+        # 1. Public user (7777) MUST be blocked on ALL nFXCF commands
+        for cmd in (
+            bot._cmd_nfxcf_count,
+            bot._cmd_nfxcf_today,
+            bot._cmd_nfxcf_reward,
+            bot._cmd_nfxcf_help,
+        ):
+            upd = _FakeUpdate(7777)
+            await cmd(upd, None)  # type: ignore[arg-type]
+            self.assertEqual(len(upd.effective_message.replies), 1)
+            self.assertIn("Access denied", upd.effective_message.replies[0])
+            self.assertNotIn("nFXCF", upd.effective_message.replies[0])
+
+        # 2. Public user (7777) MUST be blocked on ALL nFXCF callbacks
+        for cb_data in ("nfxcf:count", "nfxcf:today", "nfxcf:reward", "nfxcf:help"):
+            q = _FakeQuery(cb_data)
+            await bot._on_callback(_FakeUpdate(7777, query=q), None)  # type: ignore[arg-type]
+            self.assertTrue(any("Admin access required" in a for a in q.answered))
+            self.assertEqual(q.edits, [])
+
+        # 3. Owner (9001) and Delegated Sub-Admin (9002) CAN access all nFXCF commands & callbacks
+        for admin_uid in (9001, 9002):
+            upd_c = _FakeUpdate(admin_uid)
+            await bot._cmd_nfxcf_count(upd_c, None)  # type: ignore[arg-type]
+            self.assertTrue(any("96.83 nFXCF" in r for r in upd_c.effective_message.replies))
+
+            upd_h = _FakeUpdate(admin_uid)
+            await bot._cmd_nfxcf_help(upd_h, None)  # type: ignore[arg-type]
+            self.assertTrue(any(NFXCF_TOKEN_ADDRESS in r for r in upd_h.effective_message.replies))
+
+            with patch.object(tg_mod, "ParseMode", type("_PM", (), {"HTML": "HTML"})):
+                q = _FakeQuery("nfxcf:reward")
+                await bot._on_callback(_FakeUpdate(admin_uid, query=q), None)  # type: ignore[arg-type]
+                self.assertTrue(any("1.053 USDC" in e for e in q.edits))
+
+        # 4. Public user keyboard MUST NOT expose nFXCF button; Admin menu DOES expose it
+        class _Btn:
+            def __init__(self, text: str, callback_data: str = "") -> None:
+                self.text = text
+                self.callback_data = callback_data
+
+        class _Markup:
+            def __init__(self, rows: list[list[Any]]) -> None:
+                self.inline_keyboard = rows
+
+        with patch.object(tg_mod, "InlineKeyboardButton", _Btn), patch.object(
+            tg_mod, "InlineKeyboardMarkup", _Markup
+        ):
+            pub_kb = bot._public_user_keyboard(is_active=True)
+            pub_cbs = [b.callback_data for row in pub_kb.inline_keyboard for b in row]
+            self.assertFalse(any(cb.startswith("nfxcf:") for cb in pub_cbs))
+
+            adm_kb = bot._main_menu_keyboard(is_owner=False)
+            adm_cbs = [b.callback_data for row in adm_kb.inline_keyboard for b in row]
+            self.assertIn("nfxcf:count", adm_cbs)
+
 
 if __name__ == "__main__":
     unittest.main()

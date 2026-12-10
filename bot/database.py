@@ -171,13 +171,6 @@ def _record_to_watched_wallet(row: Any) -> WatchedWallet:
     return WatchedWallet.from_dict(data)
 
 
-def _record_to_wallet_event(row: Any) -> WalletEvent:
-    data = dict(row)
-    data["block_timestamp"] = _to_iso_str(data.get("block_timestamp")) or utc_now().isoformat()
-    data["created_at"] = _to_iso_str(data.get("created_at"))
-    return WalletEvent.from_dict(data)
-
-
 def _parse_iso_datetime(value: str) -> datetime:
     if not value:
         return utc_now()
@@ -265,6 +258,7 @@ class PostgresDatabase:
         self._pool_lock = asyncio.Lock()
         self._dedup_cache = LRUDedupCache(max_size=10_000)
         self._dedup_lock = asyncio.Lock()
+        self._bot_config_migrated: bool = False
 
     async def connect(self) -> None:
         """Create the asyncpg connection pool with pooler-safe settings."""
@@ -364,6 +358,39 @@ class PostgresDatabase:
     # -------------------------------------------------------------------------
     # bot_config
     # -------------------------------------------------------------------------
+    async def _ensure_bot_config_columns(self) -> None:
+        """Idempotently ensure newer bot_config columns exist on legacy deployments."""
+        if self._bot_config_migrated:
+            return
+        ddl = (
+            "ALTER TABLE public.bot_config "
+            "ADD COLUMN IF NOT EXISTS priority_outgoing_enabled BOOLEAN NOT NULL DEFAULT TRUE; "
+            "ALTER TABLE public.bot_config "
+            "ADD COLUMN IF NOT EXISTS priority_outgoing_min_usd DOUBLE PRECISION NOT NULL DEFAULT 500.0; "
+            "ALTER TABLE public.bot_config "
+            "ADD COLUMN IF NOT EXISTS public_notifications_enabled BOOLEAN NOT NULL DEFAULT TRUE"
+        )
+        try:
+            await self._run_with_retry(
+                "migrate_bot_config_columns",
+                lambda c: c.execute(ddl),
+            )
+            self._bot_config_migrated = True
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_missing_bot_config_column_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "does not exist" in msg and any(
+            col in msg
+            for col in (
+                "public_notifications_enabled",
+                "priority_outgoing_enabled",
+                "priority_outgoing_min_usd",
+            )
+        )
+
     async def ensure_bot_config(
         self,
         admin_id: int,
@@ -371,8 +398,11 @@ class PostgresDatabase:
         default_min_usd: float,
         priority_outgoing_enabled: bool = True,
         priority_outgoing_min_usd: float = 500.0,
+        public_notifications_enabled: bool = True,
     ) -> BotConfig:
-        """Load singleton bot_config (id=1) or create it on first boot."""
+        """Load singleton bot_config (id=1) or create it on first boot (with safe column migration)."""
+        await self._ensure_bot_config_columns()
+
         existing = await self.get_bot_config()
         if existing is not None:
             return existing
@@ -380,12 +410,14 @@ class PostgresDatabase:
         sql = """
             INSERT INTO public.bot_config (
                 id, admin_id, alert_chat_id, default_min_usd,
-                priority_outgoing_enabled, priority_outgoing_min_usd, updated_at
+                priority_outgoing_enabled, priority_outgoing_min_usd,
+                public_notifications_enabled, updated_at
             )
-            VALUES (1, $1, $2, $3, $4, $5, NOW())
+            VALUES (1, $1, $2, $3, $4, $5, $6, NOW())
             ON CONFLICT (id) DO NOTHING
             RETURNING id, admin_id, alert_chat_id, default_min_usd,
-                      priority_outgoing_enabled, priority_outgoing_min_usd, updated_at
+                      priority_outgoing_enabled, priority_outgoing_min_usd,
+                      public_notifications_enabled, updated_at
         """
         row = await self._run_with_retry(
             "ensure_bot_config",
@@ -396,6 +428,7 @@ class PostgresDatabase:
                 float(default_min_usd),
                 bool(priority_outgoing_enabled),
                 float(priority_outgoing_min_usd),
+                bool(public_notifications_enabled),
             ),
         )
         if row is not None:
@@ -409,11 +442,19 @@ class PostgresDatabase:
     async def get_bot_config(self) -> Optional[BotConfig]:
         sql = """
             SELECT id, admin_id, alert_chat_id, default_min_usd,
-                   priority_outgoing_enabled, priority_outgoing_min_usd, updated_at
+                   priority_outgoing_enabled, priority_outgoing_min_usd,
+                   public_notifications_enabled, updated_at
             FROM public.bot_config
             WHERE id = 1
         """
-        row = await self._run_with_retry("get_bot_config", lambda c: c.fetchrow(sql))
+        try:
+            row = await self._run_with_retry("get_bot_config", lambda c: c.fetchrow(sql))
+        except DatabaseError as exc:
+            if not self._bot_config_migrated and self._is_missing_bot_config_column_error(exc):
+                await self._ensure_bot_config_columns()
+                row = await self._run_with_retry("get_bot_config", lambda c: c.fetchrow(sql))
+            else:
+                raise
         return _record_to_bot_config(row) if row is not None else None
 
     async def update_bot_config(
@@ -423,6 +464,7 @@ class PostgresDatabase:
         default_min_usd: Optional[float] = None,
         priority_outgoing_enabled: Optional[bool] = None,
         priority_outgoing_min_usd: Optional[float] = None,
+        public_notifications_enabled: Optional[bool] = None,
     ) -> BotConfig:
         sets: list[str] = ["updated_at = NOW()"]
         args: list[Any] = []
@@ -439,15 +481,28 @@ class PostgresDatabase:
         if priority_outgoing_min_usd is not None:
             args.append(float(priority_outgoing_min_usd))
             sets.append(f"priority_outgoing_min_usd = ${len(args)}")
+        if public_notifications_enabled is not None:
+            args.append(bool(public_notifications_enabled))
+            sets.append(f"public_notifications_enabled = ${len(args)}")
 
         sql = f"""
             UPDATE public.bot_config
             SET {', '.join(sets)}
             WHERE id = 1
             RETURNING id, admin_id, alert_chat_id, default_min_usd,
-                      priority_outgoing_enabled, priority_outgoing_min_usd, updated_at
+                      priority_outgoing_enabled, priority_outgoing_min_usd,
+                      public_notifications_enabled, updated_at
         """
-        row = await self._run_with_retry("update_bot_config", lambda c: c.fetchrow(sql, *args))
+        try:
+            row = await self._run_with_retry("update_bot_config", lambda c: c.fetchrow(sql, *args))
+        except DatabaseError as exc:
+            if not self._bot_config_migrated and self._is_missing_bot_config_column_error(exc):
+                await self._ensure_bot_config_columns()
+                row = await self._run_with_retry(
+                    "update_bot_config", lambda c: c.fetchrow(sql, *args)
+                )
+            else:
+                raise
         if row is None:
             raise DatabaseError("bot_config singleton row (id=1) not found")
         return _record_to_bot_config(row)
@@ -1020,7 +1075,7 @@ class PostgresDatabase:
         return row is not None
 
     # -------------------------------------------------------------------------
-    # wallet_events (Atomic Deduplication & 24h/48h/72h Indexed History)
+    # wallet_events (Atomic Deduplication)
     # -------------------------------------------------------------------------
     async def claim_wallet_event_if_new(self, event: WalletEvent) -> bool:
         """Atomically insert a wallet event using UNIQUE(event_key). Returns True if newly claimed."""
@@ -1059,46 +1114,6 @@ class PostgresDatabase:
         )
         return row is not None
 
-    async def bulk_upsert_wallet_events(self, events: list[WalletEvent]) -> int:
-        """Batch-insert historical/backfilled wallet events with ON CONFLICT (event_key) DO NOTHING."""
-        if not events:
-            return 0
-        sql = """
-            INSERT INTO public.wallet_events (
-                event_key, tx_hash, log_index, chain, wallet_address,
-                direction, counterparty, token_symbol, token_address,
-                amount, amount_usd, block_number, block_timestamp,
-                alert_sent, is_priority_outgoing
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-            ON CONFLICT (event_key) DO NOTHING
-        """
-        rows_args = [
-            (
-                ev.event_key,
-                ev.tx_hash.lower(),
-                int(ev.log_index),
-                ev.chain.lower(),
-                ev.wallet_address,
-                ev.direction.upper(),
-                ev.counterparty,
-                ev.token_symbol,
-                ev.token_address,
-                float(ev.amount),
-                float(ev.amount_usd),
-                int(ev.block_number),
-                _parse_iso_datetime(ev.block_timestamp),
-                bool(ev.alert_sent),
-                bool(ev.is_priority_outgoing),
-            )
-            for ev in events
-        ]
-        await self._run_with_retry(
-            "bulk_upsert_wallet_events",
-            lambda c: c.executemany(sql, rows_args),
-        )
-        return len(rows_args)
-
     async def mark_wallet_event_alert_sent(self, event_key: str, alert_sent: bool = True) -> None:
         sql = "UPDATE public.wallet_events SET alert_sent = $1 WHERE event_key = $2"
         await self._run_with_retry(
@@ -1119,120 +1134,6 @@ class PostgresDatabase:
                 "Failed to release unclaimed wallet_event for retry",
                 extra={"ctx": {"event_key": event_key, "error": str(exc)}},
             )
-
-    async def list_wallet_events_since(
-        self,
-        chain: str,
-        wallet_address: str,
-        hours: int,
-        *,
-        allowed_token_addresses: Optional[list[str]] = None,
-        include_native: bool = True,
-    ) -> list[WalletEvent]:
-        """Fetch deduplicated wallet events since `now - hours`, optionally filtered by target tokens."""
-        cutoff = utc_now() - timedelta(hours=max(1, int(hours)))
-        args: list[Any] = [chain.lower(), wallet_address, cutoff]
-        token_clause = ""
-        if allowed_token_addresses is not None:
-            norm_addrs = [a.strip().lower() for a in allowed_token_addresses if a and a.strip()]
-            if norm_addrs and include_native:
-                args.append(norm_addrs)
-                token_clause = f"AND (token_address IS NULL OR LOWER(token_address) = ANY(${len(args)}::text[]))"
-            elif norm_addrs:
-                args.append(norm_addrs)
-                token_clause = f"AND token_address IS NOT NULL AND LOWER(token_address) = ANY(${len(args)}::text[])"
-            elif include_native:
-                token_clause = "AND token_address IS NULL"
-            else:
-                return []
-
-        sql = f"""
-            SELECT id, event_key, tx_hash, log_index, chain, wallet_address,
-                   direction, counterparty, token_symbol, token_address,
-                   amount, amount_usd, block_number, block_timestamp,
-                   alert_sent, is_priority_outgoing, created_at
-            FROM public.wallet_events
-            WHERE chain = $1
-              AND LOWER(wallet_address) = LOWER($2)
-              AND block_timestamp >= $3
-              {token_clause}
-            ORDER BY block_timestamp DESC, id DESC
-            LIMIT 10000
-        """
-        rows = await self._run_with_retry(
-            "list_wallet_events_since",
-            lambda c: c.fetch(sql, *args),
-        )
-        return [_record_to_wallet_event(r) for r in (rows or [])]
-
-    async def get_wallet_window_counts(
-        self,
-        chain: str,
-        wallet_address: str,
-        hours: int,
-        *,
-        special_outgoing_min_usd: float = 100.0,
-        allowed_token_addresses: Optional[list[str]] = None,
-        include_native: bool = True,
-    ) -> dict[str, int]:
-        """Single indexed SQL aggregation returning exact 24h/48h/72h counts with optional token filter."""
-        cutoff = utc_now() - timedelta(hours=max(1, int(hours)))
-        args: list[Any] = [
-            chain.lower(),
-            wallet_address,
-            cutoff,
-            float(special_outgoing_min_usd),
-        ]
-        token_clause = ""
-        if allowed_token_addresses is not None:
-            norm_addrs = [a.strip().lower() for a in allowed_token_addresses if a and a.strip()]
-            if norm_addrs and include_native:
-                args.append(norm_addrs)
-                token_clause = f"AND (token_address IS NULL OR LOWER(token_address) = ANY(${len(args)}::text[]))"
-            elif norm_addrs:
-                args.append(norm_addrs)
-                token_clause = f"AND token_address IS NOT NULL AND LOWER(token_address) = ANY(${len(args)}::text[])"
-            elif include_native:
-                token_clause = "AND token_address IS NULL"
-            else:
-                return {
-                    "total_count": 0,
-                    "incoming_count": 0,
-                    "outgoing_count": 0,
-                    "special_outgoing_gt_100_count": 0,
-                }
-
-        sql = f"""
-            SELECT
-                COUNT(*) AS total_count,
-                COUNT(*) FILTER (WHERE direction = 'IN') AS incoming_count,
-                COUNT(*) FILTER (WHERE direction = 'OUT') AS outgoing_count,
-                COUNT(*) FILTER (
-                    WHERE direction = 'OUT' AND amount_usd > $4
-                ) AS special_outgoing_gt_100_count
-            FROM public.wallet_events
-            WHERE chain = $1
-              AND LOWER(wallet_address) = LOWER($2)
-              AND block_timestamp >= $3
-              {token_clause}
-        """
-        row = await self._run_with_retry(
-            "get_wallet_window_counts",
-            lambda c: c.fetchrow(sql, *args),
-        )
-        if row is None:
-            return {
-                "total_count": 0,
-                "incoming_count": 0,
-                "outgoing_count": 0,
-                "special_outgoing_gt_100_count": 0,
-            }
-        return {
-            "total_count": int(row["total_count"] or 0),
-            "incoming_count": int(row["incoming_count"] or 0),
-            "outgoing_count": int(row["outgoing_count"] or 0),
-            "special_outgoing_gt_100_count": int(row["special_outgoing_gt_100_count"] or 0),
-        }
 
     # -------------------------------------------------------------------------
     # chain_cursors (Smart Persistent Block Checkpoints)
@@ -1296,12 +1197,12 @@ class PostgresDatabase:
         }
 
     # -------------------------------------------------------------------------
-    # Periodic DB Retention / Cleanup (Always retains >72h for reports)
+    # Periodic DB Retention / Cleanup
     # -------------------------------------------------------------------------
     async def prune_old_events(self, retention_days: int = 10) -> tuple[int, int]:
         """Delete expired rows from `processed_events` and `wallet_events`.
 
-        Enforces a minimum floor of 4 days (>72h) so 24h/48h/72h reports are never affected.
+        Enforces a minimum floor of 4 days to preserve recent deduplication state.
         Returns `(deleted_processed_events, deleted_wallet_events)`.
         """
         effective_days = max(4, int(retention_days))
@@ -1403,6 +1304,7 @@ class InMemoryDatabase:
         default_min_usd: float,
         priority_outgoing_enabled: bool = True,
         priority_outgoing_min_usd: float = 500.0,
+        public_notifications_enabled: bool = True,
     ) -> BotConfig:
         return self._config
 
@@ -1416,6 +1318,7 @@ class InMemoryDatabase:
         default_min_usd: Optional[float] = None,
         priority_outgoing_enabled: Optional[bool] = None,
         priority_outgoing_min_usd: Optional[float] = None,
+        public_notifications_enabled: Optional[bool] = None,
     ) -> BotConfig:
         if alert_chat_id is not None:
             self._config.alert_chat_id = int(alert_chat_id)
@@ -1425,6 +1328,8 @@ class InMemoryDatabase:
             self._config.priority_outgoing_enabled = bool(priority_outgoing_enabled)
         if priority_outgoing_min_usd is not None:
             self._config.priority_outgoing_min_usd = float(priority_outgoing_min_usd)
+        if public_notifications_enabled is not None:
+            self._config.public_notifications_enabled = bool(public_notifications_enabled)
         self._config.updated_at = utc_now().isoformat()
         return self._config
 
@@ -1648,14 +1553,6 @@ class InMemoryDatabase:
         self._wallet_events[event.event_key] = event
         return True
 
-    async def bulk_upsert_wallet_events(self, events: list[WalletEvent]) -> int:
-        inserted = 0
-        for ev in events:
-            if ev.event_key not in self._wallet_events:
-                self._wallet_events[ev.event_key] = ev
-                inserted += 1
-        return inserted
-
     async def mark_wallet_event_alert_sent(self, event_key: str, alert_sent: bool = True) -> None:
         if event_key in self._wallet_events:
             self._wallet_events[event_key].alert_sent = bool(alert_sent)
@@ -1664,69 +1561,6 @@ class InMemoryDatabase:
         ev = self._wallet_events.get(event_key)
         if ev is not None and not ev.alert_sent:
             self._wallet_events.pop(event_key, None)
-
-    async def list_wallet_events_since(
-        self,
-        chain: str,
-        wallet_address: str,
-        hours: int,
-        *,
-        allowed_token_addresses: Optional[list[str]] = None,
-        include_native: bool = True,
-    ) -> list[WalletEvent]:
-        cutoff = utc_now() - timedelta(hours=max(1, int(hours)))
-        allowed_set = (
-            {a.strip().lower() for a in allowed_token_addresses if a and a.strip()}
-            if allowed_token_addresses is not None
-            else None
-        )
-        matched: list[WalletEvent] = []
-        for ev in self._wallet_events.values():
-            if (
-                ev.chain.lower() == chain.lower()
-                and ev.wallet_address.lower() == wallet_address.lower()
-                and _parse_iso_datetime(ev.block_timestamp) >= cutoff
-            ):
-                if allowed_set is not None:
-                    if ev.token_address is None:
-                        if not include_native:
-                            continue
-                    elif ev.token_address.strip().lower() not in allowed_set:
-                        continue
-                matched.append(ev)
-        matched.sort(key=lambda e: e.block_timestamp, reverse=True)
-        return matched
-
-    async def get_wallet_window_counts(
-        self,
-        chain: str,
-        wallet_address: str,
-        hours: int,
-        *,
-        special_outgoing_min_usd: float = 100.0,
-        allowed_token_addresses: Optional[list[str]] = None,
-        include_native: bool = True,
-    ) -> dict[str, int]:
-        events = await self.list_wallet_events_since(
-            chain,
-            wallet_address,
-            hours,
-            allowed_token_addresses=allowed_token_addresses,
-            include_native=include_native,
-        )
-        inc = sum(1 for e in events if e.direction.upper() == "IN")
-        out = sum(1 for e in events if e.direction.upper() == "OUT")
-        special = sum(
-            1
-            for e in events
-            if e.direction.upper() == "OUT" and float(e.amount_usd) > float(special_outgoing_min_usd)
-        )
-        return {
-            "total_count": inc + out,
-            "incoming_count": inc,
-            "outgoing_count": out,
-            "special_outgoing_gt_100_count": special,
-        }
 
     async def get_chain_cursor(self, chain: str, watcher_type: str) -> int:
         return int(self._cursors.get((chain.lower(), watcher_type.lower()), 0))

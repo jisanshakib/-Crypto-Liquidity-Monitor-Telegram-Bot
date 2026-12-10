@@ -51,7 +51,6 @@ from bot.telegram_admin import (
     format_live_liquidity_summary_html,
     format_priority_outgoing_alert_html,
     format_wallet_inflow_alert_html,
-    format_wallet_window_report_html,
 )
 from bot.watchdog import WatchdogSupervisor
 from bot.web3_monitor import (
@@ -1085,133 +1084,9 @@ class TestWalletMonitoringPriorityAndHistory(unittest.IsolatedAsyncioTestCase):
         inflow_html = format_wallet_inflow_alert_html(prio_alert)
         self.assertIn("TARGET TOKEN INCREASE", inflow_html)
 
-    async def test_wallet_window_report_24h_48h_72h_and_html_format(self) -> None:
-        chains = build_default_chains()
-        db = InMemoryDatabase()
-        price_engine = PriceEngine(chains=chains)
-
-        async def _noop(_a: LiquidityAlert) -> bool:
-            return True
-
-        monitor = Web3LiquidityMonitor(
-            chains=chains, db=db, price_engine=price_engine, alert_callback=_noop
-        )
-
+    async def test_decode_transfer_log_and_history_system_removed(self) -> None:
         wallet_addr = "0x3333333333333333333333333333333333333333"
         other_addr = "0x4444444444444444444444444444444444444444"
-        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
-
-        # Seed a DB-indexed native transfer
-        await db.claim_wallet_event_if_new(
-            WalletEvent(
-                event_key="native_db_1",
-                tx_hash="0x" + "5" * 64,
-                log_index=0,
-                chain="bsc",
-                wallet_address=wallet_addr,
-                direction="IN",
-                token_symbol="BNB",
-                amount=2.0,
-                amount_usd=1200.0,
-                block_number=990,
-            )
-        )
-
-        async def _mock_est(_c: str, _ts: int) -> tuple[int, int, int, int]:
-            now = int(datetime.now(timezone.utc).timestamp())
-            return 900, now - 48 * 3600, 1000, now
-
-        async def _mock_logs(
-            _chain: Any, _fb: int, _tb: int, _addrs: list[str], topics: list[Any], **_kwargs: Any
-        ) -> list[dict[str, Any]]:
-            # Incoming filter has None at topics[1]
-            if topics[1] is None:
-                return [
-                    {
-                        "address": usdt_bsc,
-                        "topics": [
-                            TOPIC_TRANSFER,
-                            encode_topic_address(other_addr),
-                            encode_topic_address(wallet_addr),
-                        ],
-                        "data": "0x" + _encode_uint256(500 * 10**18),
-                        "transactionHash": "0x" + "6" * 64,
-                        "logIndex": "0x0",
-                        "blockNumber": hex(950),
-                    }
-                ]
-            return [
-                {
-                    "address": usdt_bsc,
-                    "topics": [
-                        TOPIC_TRANSFER,
-                        encode_topic_address(wallet_addr),
-                        encode_topic_address(other_addr),
-                    ],
-                    "data": "0x" + _encode_uint256(300 * 10**18),  # $300 -> counted in >$100
-                    "transactionHash": "0x" + "7" * 64,
-                    "logIndex": "0x1",
-                    "blockNumber": hex(980),
-                },
-                {
-                    "address": usdt_bsc,
-                    "topics": [
-                        TOPIC_TRANSFER,
-                        encode_topic_address(wallet_addr),
-                        encode_topic_address(other_addr),
-                    ],
-                    "data": "0x" + _encode_uint256(100 * 10**18),  # Exactly $100 -> NOT >$100
-                    "transactionHash": "0x" + "8" * 64,
-                    "logIndex": "0x2",
-                    "blockNumber": hex(985),
-                },
-            ]
-
-        monitor.estimate_block_for_timestamp = _mock_est  # type: ignore[method-assign]
-        monitor._get_logs_adaptive = _mock_logs  # type: ignore[method-assign]
-
-        report = await monitor.fetch_wallet_window_report(
-            "bsc", wallet_addr, hours=48, target_tokens=["ALL"], wallet_label="Vault"
-        )
-        self.assertEqual(report.hours, 48)
-        self.assertEqual(report.total_count, 4)
-        self.assertEqual(report.incoming_count, 2)  # DB native BNB + on-chain USDT
-        self.assertEqual(report.outgoing_count, 2)  # $300 + $100 on-chain USDT
-        self.assertEqual(report.special_outgoing_gt_100_count, 1)  # Strictly >$100 only
-        self.assertFalse(report.timed_out)
-
-        html_report = format_wallet_window_report_html(report)
-        self.assertIn("Last 48 Hours", html_report)
-        self.assertIn("Total Transactions:</b> <b>4</b>", html_report)
-        self.assertIn("Total Incoming:</b> <b>2</b>", html_report)
-        self.assertIn("Total Outgoing:</b> <b>2</b>", html_report)
-        self.assertIn("Special Outgoing (&gt;$100 USD):</b> <b>1</b>", html_report)
-        self.assertIn("Vault", html_report)
-        # Ensure verbose transaction list clutter is removed
-        self.assertNotIn("Incoming Transactions (", html_report)
-        self.assertNotIn("Outgoing Transactions (", html_report)
-
-        # Hard timeout test: hanging RPC returns instant DB counts promptly without hanging!
-        async def _hanging_est(_c: str, _ts: int) -> tuple[int, int, int, int]:
-            await asyncio.sleep(10.0)
-            return 0, 0, 0, 0
-
-        monitor.estimate_block_for_timestamp = _hanging_est  # type: ignore[method-assign]
-        fast_report = await monitor.fetch_wallet_window_report(
-            "bsc",
-            wallet_addr,
-            hours=24,
-            target_tokens=["ALL"],
-            wallet_label="Vault",
-            hard_timeout_seconds=0.15,
-        )
-        self.assertTrue(fast_report.timed_out)
-        # DB native BNB + the 2 recently backfilled USDT events within 24h are all returned instantly!
-        self.assertEqual(fast_report.total_count, 3)
-        self.assertEqual(fast_report.incoming_count, 1)
-        self.assertEqual(fast_report.outgoing_count, 2)
-        self.assertEqual(fast_report.special_outgoing_gt_100_count, 1)
-        self.assertIn("timed out", (fast_report.note or "").lower())
 
         # Verify decode_transfer_log helper directly
         frm, to, val = decode_transfer_log(
@@ -1227,6 +1102,67 @@ class TestWalletMonitoringPriorityAndHistory(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frm.lower(), other_addr)
         self.assertEqual(to.lower(), wallet_addr)
         self.assertEqual(val, 12345)
+
+        # Verify 24h/48h/72h wallet history APIs & UI buttons are completely removed
+        import bot.telegram_admin as tg_mod
+
+        self.assertFalse(hasattr(Web3LiquidityMonitor, "fetch_wallet_window_report"))
+        self.assertFalse(hasattr(Web3LiquidityMonitor, "estimate_block_for_timestamp"))
+        self.assertFalse(hasattr(InMemoryDatabase, "list_wallet_events_since"))
+        self.assertFalse(hasattr(InMemoryDatabase, "get_wallet_window_counts"))
+        self.assertFalse(hasattr(PostgresDatabase, "list_wallet_events_since"))
+        self.assertFalse(hasattr(PostgresDatabase, "get_wallet_window_counts"))
+        self.assertFalse(hasattr(tg_mod, "format_wallet_window_report_html"))
+
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=1001,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+        )
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=1001)
+        saved_w = await db.upsert_watched_wallet(
+            WatchedWallet(
+                id=None,
+                chain="bsc",
+                wallet_address=wallet_addr,
+                label="Vault",
+                target_tokens=["ALL"],
+                min_usd_threshold=500.0,
+            )
+        )
+        pe = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        w3 = Web3LiquidityMonitor(chains=settings.chains, db=db, price_engine=pe, alert_callback=_noop)
+        bot = TelegramAdminBot(
+            settings=settings, db=db, monitor=w3, watchdog=WatchdogSupervisor(db=db)
+        )
+
+        class _Btn:
+            def __init__(self, text: str, callback_data: str = "") -> None:
+                self.text = text
+                self.callback_data = callback_data
+
+        class _Markup:
+            def __init__(self, rows: list[list[Any]]) -> None:
+                self.inline_keyboard = rows
+
+        with patch.object(tg_mod, "InlineKeyboardButton", _Btn), patch.object(
+            tg_mod, "InlineKeyboardMarkup", _Markup
+        ):
+            assert saved_w.id is not None
+            detail_text, detail_kb = await bot._build_wallet_detail_view(saved_w.id, 0)
+            all_buttons = [b for row in detail_kb.inline_keyboard for b in row]
+            all_cb = [b.callback_data for b in all_buttons]
+            all_labels = [b.text for b in all_buttons]
+            self.assertNotIn("24 Hours", " ".join(all_labels))
+            self.assertNotIn("48 Hours", " ".join(all_labels))
+            self.assertNotIn("72 Hours", " ".join(all_labels))
+            self.assertFalse(any(cb.startswith("wal:tx:") for cb in all_cb))
+            self.assertNotIn("Select a time window", detail_text)
 
 
 class TestOptimizationsAccuracyAndIsolation(unittest.IsolatedAsyncioTestCase):
@@ -1441,17 +1377,13 @@ class TestOptimizationsAccuracyAndIsolation(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        # Even if retention_days=1 is requested, floor of 4 days protects the 72h window!
+        # Even if retention_days=1 is requested, floor of 4 days protects recent deduplication events!
         _, del_wal = await db.prune_old_events(retention_days=1)
-        self.assertEqual(del_wal, 1)  # Only 12-day-old row deleted; 60h row preserved!
-
-        counts = await db.get_wallet_window_counts(
-            "bsc", "0x3333333333333333333333333333333333333333", hours=72
-        )
-        self.assertEqual(counts["total_count"], 2)
-        self.assertEqual(counts["incoming_count"], 1)
-        self.assertEqual(counts["outgoing_count"], 1)
-        self.assertEqual(counts["special_outgoing_gt_100_count"], 1)
+        self.assertEqual(del_wal, 1)  # Only 12-day-old row deleted; 60h & fresh rows preserved!
+        self.assertEqual(len(db._wallet_events), 2)
+        self.assertNotIn("old_1", db._wallet_events)
+        self.assertIn("mid_1", db._wallet_events)
+        self.assertIn("fresh_1", db._wallet_events)
 
     async def test_priority_alert_queue_ordering_and_watchdog_owner_alerts(self) -> None:
         settings = Settings(
@@ -2015,7 +1947,11 @@ class TestStrictTargetTokenAndWindowAccuracy(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(wallet_alerts), 0)
         for w_addr in [w_usdt_addr, w_usdt_sym, w_native, w_empty]:
-            evs = await db.list_wallet_events_since("bsc", w_addr, 24)
+            evs = [
+                ev
+                for ev in db._wallet_events.values()
+                if ev.chain.lower() == "bsc" and ev.wallet_address.lower() == w_addr.lower()
+            ]
             self.assertEqual(len(evs), 0)
 
         # 2. Native BNB delta (+5 BNB = $3,000 IN, -5 BNB = $3,000 OUT) -> ONLY w_native triggers!
@@ -2156,15 +2092,16 @@ class TestStrictTargetTokenAndWindowAccuracy(unittest.IsolatedAsyncioTestCase):
             await monitor._handle_wallet_transfer_log(bsc, log, [w])
 
         self.assertEqual(rpc_calls, 1)
-        # Because historical_ts is 30h ago: 24h DB window has 0 events, 48h DB window has 2 events!
-        evs_24 = await db.list_wallet_events_since("bsc", wallet_addr, 24)
-        evs_48 = await db.list_wallet_events_since("bsc", wallet_addr, 48)
-        self.assertEqual(len(evs_24), 0)
-        self.assertEqual(len(evs_48), 2)
+        stored_50000 = [
+            ev
+            for ev in db._wallet_events.values()
+            if ev.wallet_address.lower() == wallet_addr.lower() and ev.block_number == 50000
+        ]
+        self.assertEqual(len(stored_50000), 2)
         expected_iso = datetime.fromtimestamp(historical_ts, tz=timezone.utc).isoformat()
-        self.assertEqual(evs_48[0].block_timestamp, expected_iso)
+        self.assertTrue(all(ev.block_timestamp == expected_iso for ev in stored_50000))
 
-        # Failing block lookup gracefully falls back to current UTC (so it lands inside 24h window)
+        # Failing block lookup gracefully falls back to current UTC
         fallback_log = {
             "address": usdt_bsc,
             "topics": [
@@ -2178,391 +2115,14 @@ class TestStrictTargetTokenAndWindowAccuracy(unittest.IsolatedAsyncioTestCase):
             "blockNumber": hex(50001),
         }
         await monitor._handle_wallet_transfer_log(bsc, fallback_log, [w])
-        evs_24_after = await db.list_wallet_events_since("bsc", wallet_addr, 24)
-        self.assertEqual(len(evs_24_after), 1)
-
-    async def test_window_24h_48h_72h_distinct_counts_and_true_bsc_block_spans(self) -> None:
-        """Verify 24h / 48h / 72h produce strictly distinct counts & full BSC block spans (no 6k clamp)."""
-        chains = build_default_chains()
-        db = InMemoryDatabase()
-        price_engine = PriceEngine(chains=chains)
-
-        async def _noop(_a: LiquidityAlert) -> bool:
-            return True
-
-        monitor = Web3LiquidityMonitor(
-            chains=chains, db=db, price_engine=price_engine, alert_callback=_noop
-        )
-
-        wallet_addr = "0x7777777777777777777777777777777777777777"
-        other_addr = "0x8888888888888888888888888888888888888888"
-        usdt_bsc = "0x55d398326f99059fF775485246999027B3197955"
-        usdc_bsc = "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d"
-
-        now_dt = datetime.now(timezone.utc)
-        now_ts = int(now_dt.timestamp())
-        head_block = 45_000_000  # Realistic BSC head block (~3s/block -> 1,200 blocks/hour)
-
-        def _blk_at_hours_ago(h: float) -> int:
-            return head_block - int(h * 1200)
-
-        def _iso_at_hours_ago(h: float) -> str:
-            return (now_dt - timedelta(hours=h)).isoformat()
-
-        # Seed DB with:
-        # - 6h ago (0-24h): 1 USDT IN ($500) + 1 non-target USDC OUT ($900, must be excluded!)
-        # - 36h ago (24-48h): 1 USDT IN ($400)
-        # - 60h ago (48-72h): 1 USDT IN ($300)
-        # - 80h ago (>72h): 1 USDT IN ($1000, must be excluded from all windows!)
-        db_seed = [
-            WalletEvent(
-                event_key="db_6h_usdt_in",
-                tx_hash="0x" + "1" * 64,
-                log_index=0,
-                chain="bsc",
-                wallet_address=wallet_addr,
-                direction="IN",
-                token_symbol="USDT",
-                token_address=usdt_bsc,
-                amount=500.0,
-                amount_usd=500.0,
-                block_number=_blk_at_hours_ago(6),
-                block_timestamp=_iso_at_hours_ago(6),
-            ),
-            WalletEvent(
-                event_key="db_6h_usdc_out_ignored",
-                tx_hash="0x" + "2" * 64,
-                log_index=0,
-                chain="bsc",
-                wallet_address=wallet_addr,
-                direction="OUT",
-                token_symbol="USDC",
-                token_address=usdc_bsc,
-                amount=900.0,
-                amount_usd=900.0,
-                block_number=_blk_at_hours_ago(6),
-                block_timestamp=_iso_at_hours_ago(6),
-            ),
-            WalletEvent(
-                event_key="db_36h_usdt_in",
-                tx_hash="0x" + "3" * 64,
-                log_index=0,
-                chain="bsc",
-                wallet_address=wallet_addr,
-                direction="IN",
-                token_symbol="USDT",
-                token_address=usdt_bsc,
-                amount=400.0,
-                amount_usd=400.0,
-                block_number=_blk_at_hours_ago(36),
-                block_timestamp=_iso_at_hours_ago(36),
-            ),
-            WalletEvent(
-                event_key="db_60h_usdt_in",
-                tx_hash="0x" + "4" * 64,
-                log_index=0,
-                chain="bsc",
-                wallet_address=wallet_addr,
-                direction="IN",
-                token_symbol="USDT",
-                token_address=usdt_bsc,
-                amount=300.0,
-                amount_usd=300.0,
-                block_number=_blk_at_hours_ago(60),
-                block_timestamp=_iso_at_hours_ago(60),
-            ),
-            WalletEvent(
-                event_key="db_80h_usdt_in_expired",
-                tx_hash="0x" + "5" * 64,
-                log_index=0,
-                chain="bsc",
-                wallet_address=wallet_addr,
-                direction="IN",
-                token_symbol="USDT",
-                token_address=usdt_bsc,
-                amount=1000.0,
-                amount_usd=1000.0,
-                block_number=_blk_at_hours_ago(80),
-                block_timestamp=_iso_at_hours_ago(80),
-            ),
+        stored_50001 = [
+            ev
+            for ev in db._wallet_events.values()
+            if ev.wallet_address.lower() == wallet_addr.lower() and ev.block_number == 50001
         ]
-        for ev in db_seed:
-            await db.claim_wallet_event_if_new(ev)
-
-        # Verify DB-level get_wallet_window_counts honors BOTH cutoff_utc AND target-token filter
-        db_c24 = await db.get_wallet_window_counts(
-            "bsc", wallet_addr, 24, allowed_token_addresses=[usdt_bsc], include_native=False
-        )
-        db_c48 = await db.get_wallet_window_counts(
-            "bsc", wallet_addr, 48, allowed_token_addresses=[usdt_bsc], include_native=False
-        )
-        db_c72 = await db.get_wallet_window_counts(
-            "bsc", wallet_addr, 72, allowed_token_addresses=[usdt_bsc], include_native=False
-        )
-        self.assertEqual(
-            (db_c24["total_count"], db_c48["total_count"], db_c72["total_count"]),
-            (1, 2, 3),
-        )
-        self.assertEqual(db_c24["outgoing_count"], 0)  # $900 USDC OUT excluded!
-
-        # On-chain supplemental logs spread across 0-24h, 24-48h, 48-72h, and >72h:
-        # - 12h ago (0-24h): 1 USDT OUT ($250 -> >$100)
-        # - 36h ago (24-48h): 1 USDT OUT ($150 -> >$100)
-        # - 60h ago (48-72h): 1 USDT IN ($200), 1 USDT OUT ($50 -> NOT >$100), 1 USDT OUT ($500 -> >$100)
-        # - 76h ago (>72h): 1 USDT OUT ($999 -> must be excluded!)
-        all_onchain_logs = [
-            ("OUT", _blk_at_hours_ago(12), 250, "0x" + "a1" * 32, 0),
-            ("OUT", _blk_at_hours_ago(36), 150, "0x" + "a2" * 32, 0),
-            ("IN", _blk_at_hours_ago(60), 200, "0x" + "a3" * 32, 0),
-            ("OUT", _blk_at_hours_ago(60), 50, "0x" + "a4" * 32, 0),
-            ("OUT", _blk_at_hours_ago(60), 500, "0x" + "a5" * 32, 0),
-            ("OUT", _blk_at_hours_ago(76), 999, "0x" + "a6" * 32, 0),
-        ]
-
-        async def _mock_est(_c: str, target_ts: int) -> tuple[int, int, int, int]:
-            sec_back = max(0, now_ts - target_ts)
-            blk_back = int(sec_back / 3.0)
-            return head_block - blk_back, target_ts, head_block, now_ts
-
-        queried_spans: list[tuple[int, int]] = []
-
-        async def _mock_logs(
-            _chain: Any,
-            from_blk: int,
-            to_blk: int,
-            addrs: list[str],
-            topics: list[Any],
-            **_kwargs: Any,
-        ) -> list[dict[str, Any]]:
-            # Verify ONLY target USDT address was queried
-            self.assertEqual([a.lower() for a in addrs], [usdt_bsc.lower()])
-            queried_spans.append((from_blk, to_blk))
-            want_dir = "IN" if topics[1] is None else "OUT"
-            out: list[dict[str, Any]] = []
-            for d, blk, amt_usd, txh, lidx in all_onchain_logs:
-                if d == want_dir and from_blk <= blk <= to_blk:
-                    t1 = encode_topic_address(other_addr if d == "IN" else wallet_addr)
-                    t2 = encode_topic_address(wallet_addr if d == "IN" else other_addr)
-                    out.append(
-                        {
-                            "address": usdt_bsc,
-                            "topics": [TOPIC_TRANSFER, t1, t2],
-                            "data": "0x" + _encode_uint256(amt_usd * 10**18),
-                            "transactionHash": txh,
-                            "logIndex": hex(lidx),
-                            "blockNumber": hex(blk),
-                        }
-                    )
-            return out
-
-        monitor.estimate_block_for_timestamp = _mock_est  # type: ignore[method-assign]
-        monitor._get_logs_adaptive = _mock_logs  # type: ignore[method-assign]
-
-        r24 = await monitor.fetch_wallet_window_report(
-            "bsc", wallet_addr, hours=24, target_tokens=[usdt_bsc]
-        )
-        r48 = await monitor.fetch_wallet_window_report(
-            "bsc", wallet_addr, hours=48, target_tokens=[usdt_bsc]
-        )
-        r72 = await monitor.fetch_wallet_window_report(
-            "bsc", wallet_addr, hours=72, target_tokens=[usdt_bsc]
-        )
-
-        # Strictly distinct block ranges spanning full 24h (~28.8k), 48h (~57.6k), 72h (~86.4k) blocks!
-        self.assertGreater(r24.from_block, r48.from_block)
-        self.assertGreater(r48.from_block, r72.from_block)
-        self.assertGreaterEqual(r72.to_block - r72.from_block, 85_000)
-
-        # Strictly distinct, exact counts across 24h / 48h / 72h:
-        # 24h: DB(1 IN) + onchain(1 OUT $250) -> total=2, in=1, out=1, >$100=1
-        self.assertEqual(
-            (r24.total_count, r24.incoming_count, r24.outgoing_count, r24.special_outgoing_gt_100_count),
-            (2, 1, 1, 1),
-        )
-        # 48h: +DB(1 IN) +onchain(1 OUT $150) -> total=4, in=2, out=2, >$100=2
-        self.assertEqual(
-            (r48.total_count, r48.incoming_count, r48.outgoing_count, r48.special_outgoing_gt_100_count),
-            (4, 2, 2, 2),
-        )
-        # 72h: +DB(1 IN) +onchain(1 IN, 1 OUT $50, 1 OUT $500) -> total=8, in=4, out=4, >$100=3
-        self.assertEqual(
-            (r72.total_count, r72.incoming_count, r72.outgoing_count, r72.special_outgoing_gt_100_count),
-            (8, 4, 4, 3),
-        )
-
-        # Verify Target Filter label renders cleanly in HTML report
-        html_72 = format_wallet_window_report_html(r72, target_tokens_label="USDT")
-        self.assertIn("Last 72 Hours", html_72)
-        self.assertIn("Target Filter:</b> USDT", html_72)
-        self.assertIn("Total Transactions:</b> <b>8</b>", html_72)
-        self.assertIn("Special Outgoing (&gt;$100 USD):</b> <b>3</b>", html_72)
-
-    async def test_ethereum_48h_72h_safe_chunking_ht_split_and_db_backfill(self) -> None:
-        """Verify Ethereum 24h/48h/72h avoid wide-range HT timeouts, split on timeout, and backfill DB."""
-        chains = build_default_chains()
-        db = InMemoryDatabase()
-        price_engine = PriceEngine(chains=chains)
-
-        async def _noop(_a: Any) -> bool:
-            return True
-
-        monitor = Web3LiquidityMonitor(
-            chains=chains, db=db, price_engine=price_engine, alert_callback=_noop
-        )
-
-        wallet_addr = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        other_addr = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        usdt_eth = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
-
-        now_ts = int(datetime.now(timezone.utc).timestamp())
-        head_block = 21_500_000  # Realistic Ethereum head (12s/block -> 300 blocks/hour)
-
-        def _blk_at_hours_ago(h: float) -> int:
-            return head_block - int(h * 300)
-
-        # Transfers across 0-24h, 24-48h, 48-72h, and >72h (6 decimals for ETH USDT!)
-        eth_transfers = [
-            # 0-24h (10h ago): 1 IN ($1000), 1 OUT ($300 -> >$100)
-            ("IN", _blk_at_hours_ago(10), 1000, "0x" + "11" * 32, 0),
-            ("OUT", _blk_at_hours_ago(10), 300, "0x" + "12" * 32, 1),
-            # 24-48h (36h ago): 2 IN ($500, $750), 1 OUT ($200 -> >$100)
-            ("IN", _blk_at_hours_ago(36), 500, "0x" + "21" * 32, 0),
-            ("IN", _blk_at_hours_ago(36), 750, "0x" + "22" * 32, 1),
-            ("OUT", _blk_at_hours_ago(36), 200, "0x" + "23" * 32, 2),
-            # 48-72h (60h ago): 1 IN ($400), 2 OUT ($50, $600 -> 1 >$100)
-            ("IN", _blk_at_hours_ago(60), 400, "0x" + "31" * 32, 0),
-            ("OUT", _blk_at_hours_ago(60), 50, "0x" + "32" * 32, 1),
-            ("OUT", _blk_at_hours_ago(60), 600, "0x" + "33" * 32, 2),
-            # >72h (78h ago): MUST be excluded from all three windows!
-            ("IN", _blk_at_hours_ago(78), 999, "0x" + "41" * 32, 0),
-            ("OUT", _blk_at_hours_ago(78), 999, "0x" + "42" * 32, 1),
-        ]
-
-        max_seen_span = 0
-        split_triggered = False
-
-        async def _fake_eth_rpc(
-            method: str, params: list[Any], *, timeout_seconds: Optional[float] = None
-        ) -> Any:
-            nonlocal max_seen_span, split_triggered
-            if method == "eth_blockNumber":
-                return hex(head_block)
-            if method == "eth_getBlockByNumber":
-                blk = int(params[0], 16)
-                blk_ts = now_ts - int((head_block - blk) * 12)
-                return {"timestamp": hex(blk_ts)}
-            if method == "eth_getLogs":
-                flt = params[0]
-                fb = int(flt["fromBlock"], 16)
-                tb = int(flt["toBlock"], 16)
-                span = tb - fb + 1
-                max_seen_span = max(max_seen_span, span)
-                # Ensure no oversized chunk (>1000 blocks) is ever sent on Ethereum
-                if span > 1000:
-                    raise RPCError("Hard timeout (HT): block range too wide")
-                # Also simulate a strict public RPC that times out above 600 blocks -> must auto-split!
-                if span > 600:
-                    split_triggered = True
-                    raise RPCError("HTTP timeout (3.5s) on publicnode")
-                topics = flt["topics"]
-                want_dir = "IN" if topics[1] is None else "OUT"
-                out: list[dict[str, Any]] = []
-                for d, blk, amt_usd, txh, lidx in eth_transfers:
-                    if d == want_dir and fb <= blk <= tb:
-                        t1 = encode_topic_address(other_addr if d == "IN" else wallet_addr)
-                        t2 = encode_topic_address(wallet_addr if d == "IN" else other_addr)
-                        out.append(
-                            {
-                                "address": usdt_eth,
-                                "topics": [TOPIC_TRANSFER, t1, t2],
-                                "data": "0x" + _encode_uint256(amt_usd * 10**6),
-                                "transactionHash": txh,
-                                "logIndex": hex(lidx),
-                                "blockNumber": hex(blk),
-                            }
-                        )
-                return out
-            return None
-
-        monitor._rpc_pools["ethereum"].rpc_call = _fake_eth_rpc  # type: ignore[method-assign]
-
-        r24 = await monitor.fetch_wallet_window_report(
-            "ethereum", wallet_addr, hours=24, target_tokens=[usdt_eth]
-        )
-        r48 = await monitor.fetch_wallet_window_report(
-            "ethereum", wallet_addr, hours=48, target_tokens=[usdt_eth]
-        )
-        r72 = await monitor.fetch_wallet_window_report(
-            "ethereum", wallet_addr, hours=72, target_tokens=[usdt_eth]
-        )
-
-        # Safe chunking + automatic timeout-splitting succeeded with ZERO timeouts!
-        self.assertLessEqual(max_seen_span, 1000)
-        self.assertTrue(split_triggered)
-        self.assertFalse(r24.timed_out)
-        self.assertFalse(r48.timed_out)
-        self.assertFalse(r72.timed_out)
-
-        # Distinct block spans (never collapsing 72h into 48h or 24h)
-        self.assertGreater(r24.from_block, r48.from_block)
-        self.assertGreater(r48.from_block, r72.from_block)
-        self.assertGreaterEqual(r72.to_block - r72.from_block, 21_000)
-
-        # Distinct, exact counts across 24h, 48h, and 72h
-        self.assertEqual(
-            (r24.total_count, r24.incoming_count, r24.outgoing_count, r24.special_outgoing_gt_100_count),
-            (2, 1, 1, 1),
-        )
-        self.assertEqual(
-            (r48.total_count, r48.incoming_count, r48.outgoing_count, r48.special_outgoing_gt_100_count),
-            (5, 3, 2, 2),
-        )
-        self.assertEqual(
-            (r72.total_count, r72.incoming_count, r72.outgoing_count, r72.special_outgoing_gt_100_count),
-            (8, 4, 4, 3),
-        )
-
-        # Verify distinct window labels & block ranges in HTML templates
-        html_24 = format_wallet_window_report_html(r24, target_tokens_label="USDT")
-        html_48 = format_wallet_window_report_html(r48, target_tokens_label="USDT")
-        html_72 = format_wallet_window_report_html(r72, target_tokens_label="USDT")
-        self.assertIn("Last 24 Hours", html_24)
-        self.assertIn("Last 48 Hours", html_48)
-        self.assertIn("Last 72 Hours", html_72)
-        self.assertIn(f"{r48.from_block:,}", html_48)
-        self.assertIn(f"{r72.from_block:,}", html_72)
-
-        # Verify ALL 8 events were persisted/backfilled into DB `wallet_events` (alert_sent=True)
-        db_evs_72 = await db.list_wallet_events_since(
-            "ethereum", wallet_addr, 72, allowed_token_addresses=[usdt_eth], include_native=False
-        )
-        self.assertEqual(len(db_evs_72), 8)
-        self.assertTrue(all(ev.alert_sent for ev in db_evs_72))
-
-        # Even if RPC subsequently goes completely offline, backfilled DB returns exact distinct 24h/48h/72h counts!
-        async def _offline_rpc(*_a: Any, **_kw: Any) -> Any:
-            raise RPCError("All endpoints offline")
-
-        monitor._rpc_pools["ethereum"].rpc_call = _offline_rpc  # type: ignore[method-assign]
-        monitor._window_backfill_cache.clear()
-        off24 = await monitor.fetch_wallet_window_report(
-            "ethereum", wallet_addr, hours=24, target_tokens=[usdt_eth]
-        )
-        off48 = await monitor.fetch_wallet_window_report(
-            "ethereum", wallet_addr, hours=48, target_tokens=[usdt_eth]
-        )
-        off72 = await monitor.fetch_wallet_window_report(
-            "ethereum", wallet_addr, hours=72, target_tokens=[usdt_eth]
-        )
-        self.assertEqual((off24.total_count, off48.total_count, off72.total_count), (2, 5, 8))
-        self.assertEqual(
-            (
-                off24.special_outgoing_gt_100_count,
-                off48.special_outgoing_gt_100_count,
-                off72.special_outgoing_gt_100_count,
-            ),
-            (1, 2, 3),
-        )
+        self.assertEqual(len(stored_50001), 1)
+        fb_dt = datetime.fromisoformat(str(stored_50001[0].block_timestamp))
+        self.assertLess((datetime.now(timezone.utc) - fb_dt).total_seconds(), 60.0)
 
     async def test_audit_fixes_asyncpg_record_cursor_retention_and_length_cap(self) -> None:
         # 1. PostgresDatabase.list_chain_cursor_details must work with asyncpg.Record (no .get() method!)
@@ -3022,6 +2582,385 @@ class TestAlertDeliveryResilience(unittest.IsolatedAsyncioTestCase):
 
         # Internal owner alerts remain muted by default
         self.assertFalse(await bot.send_owner_alert("Internal watchdog warning"))
+
+    async def test_public_notifications_admin_toggle_on_off_and_broadcast_filtering(self) -> None:
+        """Admin ON/OFF toggle controls public bot_users delivery while preserving admin/channel alerts."""
+        import bot.telegram_admin as tg_mod
+
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=-100555,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+            public_notifications_enabled=True,
+        )
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=-100555)
+        await db.add_bot_admin(user_id=1002, label="SubAdmin", added_by=1001)
+        await db.upsert_bot_user(chat_id=7001, username="pub1", first_name="P1", is_active=True)
+        await db.upsert_bot_user(chat_id=7002, username="pub2", first_name="P2", is_active=True)
+
+        pe = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        w3 = Web3LiquidityMonitor(chains=settings.chains, db=db, price_engine=pe, alert_callback=_noop)
+        bot = TelegramAdminBot(
+            settings=settings, db=db, monitor=w3, watchdog=WatchdogSupervisor(db=db)
+        )
+        await bot.refresh_admin_cache()
+
+        sent_to: list[int] = []
+
+        class _FakeBot:
+            async def send_message(self, *, chat_id: int, text: str, **_kw: Any) -> None:
+                sent_to.append(chat_id)
+
+        class _FakeApp:
+            bot = _FakeBot()
+
+        bot._app = _FakeApp()
+
+        liq_alert = LiquidityAlert(
+            event_type="LIQUIDITY_ADDED",
+            chain="bsc",
+            chain_name="BNB Smart Chain",
+            token_address="0x1111111111111111111111111111111111111111",
+            token_symbol="RADAR",
+            token_name="Radar Token",
+            dex_name="PancakeSwap V2",
+            pair_address="0x2222222222222222222222222222222222222222",
+            quote_symbol="BNB",
+            added_quote_amount=Decimal("5"),
+            added_token_amount=Decimal("10000"),
+            added_usd=Decimal("3000"),
+            total_pool_usd=Decimal("15000"),
+            tx_hash="0x" + "a" * 64,
+            log_index=0,
+            block_number=100,
+            explorer_url="https://bscscan.com",
+            dexscreener_chain="bsc",
+        )
+        prio_out_alert = WalletAlert(
+            direction="OUT",
+            is_priority_outgoing=True,
+            chain="bsc",
+            chain_name="BNB Smart Chain",
+            wallet_address="0x3333333333333333333333333333333333333333",
+            wallet_label="Treasury",
+            counterparty="0x4444444444444444444444444444444444444444",
+            token_symbol="USDT",
+            token_name="Tether USD",
+            token_address="0x55d398326f99059fF775485246999027B3197955",
+            amount=Decimal("250"),
+            amount_usd=Decimal("250"),
+            threshold_usd=100.0,
+            tx_hash="0x" + "b" * 64,
+            log_index=1,
+            block_number=101,
+            block_timestamp=datetime.now(timezone.utc).isoformat(),
+            explorer_url="https://bscscan.com",
+        )
+
+        # 1. Default ON -> public users (7001, 7002) receive liquidity & priority alerts
+        await bot.send_liquidity_alert(liq_alert)
+        if bot._broadcast_tasks:
+            await asyncio.gather(*list(bot._broadcast_tasks))
+        self.assertEqual(sorted(sent_to), [-100555, 7001, 7002])
+
+        sent_to.clear()
+        await bot.send_wallet_alert(prio_out_alert)
+        if bot._broadcast_tasks:
+            await asyncio.gather(*list(bot._broadcast_tasks))
+        self.assertEqual(sorted(sent_to), [-100555, 1001, 1002, 7001, 7002])
+
+        # Helper fake Update/Context/Query objects
+        class _FakeMsg:
+            def __init__(self) -> None:
+                self.replies: list[str] = []
+
+            async def reply_text(self, text: str = "", **_kw: Any) -> None:
+                self.replies.append(text)
+
+        class _FakeUser:
+            def __init__(self, uid: int) -> None:
+                self.id = uid
+                self.username = f"u{uid}"
+                self.first_name = f"User{uid}"
+
+        class _FakeUpdate:
+            def __init__(self, uid: int, query: Any = None) -> None:
+                self.effective_user = _FakeUser(uid)
+                self.effective_message = _FakeMsg()
+                self.callback_query = query
+
+        class _FakeCtx:
+            def __init__(self, args: list[str]) -> None:
+                self.args = args
+
+        # 2. Regular public user CANNOT run /public off
+        pub_upd = _FakeUpdate(7001)
+        await bot._cmd_public_notifications(pub_upd, _FakeCtx(["off"]))
+        self.assertTrue(any("Access denied" in r for r in pub_upd.effective_message.replies))
+        cfg = await db.get_bot_config()
+        assert cfg is not None
+        self.assertTrue(cfg.public_notifications_enabled)
+
+        # 3. Sub-Admin turns OFF public notifications via `/public off`
+        adm_upd = _FakeUpdate(1002)
+        await bot._cmd_public_notifications(adm_upd, _FakeCtx(["off"]))
+        self.assertTrue(any("🔴 OFF" in r for r in adm_upd.effective_message.replies))
+        cfg = await db.get_bot_config()
+        assert cfg is not None
+        self.assertFalse(cfg.public_notifications_enabled)
+
+        # When OFF -> public users receive ZERO alerts; primary alert chat & admins STILL receive!
+        sent_to.clear()
+        await bot.send_liquidity_alert(liq_alert)
+        if bot._broadcast_tasks:
+            await asyncio.gather(*list(bot._broadcast_tasks))
+        self.assertEqual(sent_to, [-100555])
+
+        sent_to.clear()
+        await bot.send_wallet_alert(prio_out_alert)
+        if bot._broadcast_tasks:
+            await asyncio.gather(*list(bot._broadcast_tasks))
+        self.assertEqual(sorted(sent_to), [-100555, 1001, 1002])
+
+        # 4. Toggle back ON via inline callback `set:pub_toggle`
+        class _Btn:
+            def __init__(self, text: str, callback_data: str = "") -> None:
+                self.text = text
+                self.callback_data = callback_data
+
+        class _Markup:
+            def __init__(self, rows: list[list[Any]]) -> None:
+                self.inline_keyboard = rows
+
+        class _FakeQuery:
+            def __init__(self, data: str) -> None:
+                self.data = data
+                self.answered: list[str] = []
+                self.edits: list[str] = []
+                self.message = _FakeMsg()
+
+            async def answer(self, text: str = "", **_kw: Any) -> None:
+                self.answered.append(text)
+
+            async def edit_message_text(self, text: str = "", **_kw: Any) -> None:
+                self.edits.append(text)
+
+        with patch.object(tg_mod, "InlineKeyboardButton", _Btn), patch.object(
+            tg_mod, "InlineKeyboardMarkup", _Markup
+        ), patch.object(tg_mod, "ParseMode", type("_PM", (), {"HTML": "HTML"})):
+            # Non-admin blocked from set:pub_toggle
+            pub_q = _FakeQuery("set:pub_toggle")
+            await bot._on_callback(_FakeUpdate(7001, query=pub_q), _FakeCtx([]))
+            self.assertTrue(any("Admin access required" in a for a in pub_q.answered))
+            self.assertFalse((await db.get_bot_config()).public_notifications_enabled)  # type: ignore[union-attr]
+
+            # Owner toggles back ON via set:pub_toggle
+            own_q = _FakeQuery("set:pub_toggle")
+            await bot._on_callback(_FakeUpdate(1001, query=own_q), _FakeCtx([]))
+            self.assertTrue((await db.get_bot_config()).public_notifications_enabled)  # type: ignore[union-attr]
+            self.assertTrue(any("Public Notifications:</b> 🟢 ON" in e for e in own_q.edits))
+
+        # Public users receive alerts again immediately!
+        sent_to.clear()
+        await bot.send_liquidity_alert(liq_alert)
+        if bot._broadcast_tasks:
+            await asyncio.gather(*list(bot._broadcast_tasks))
+        self.assertEqual(sorted(sent_to), [-100555, 7001, 7002])
+
+    async def test_audit_null_config_lazy_pg_migration_cache_warming_and_stale_callbacks(self) -> None:
+        """Verify null DB values, lazy Postgres migration, startup cache warming, and stale callback safety."""
+        import bot.telegram_admin as tg_mod
+        from bot.models import BotConfig
+
+        # 1. BotConfig.from_dict safely handles SQL NULLs without TypeError or silently disabling toggles
+        cfg_from_nulls = BotConfig.from_dict(
+            {
+                "id": None,
+                "admin_id": 1001,
+                "alert_chat_id": -100777,
+                "default_min_usd": None,
+                "priority_outgoing_enabled": None,
+                "priority_outgoing_min_usd": None,
+                "public_notifications_enabled": None,
+            }
+        )
+        self.assertEqual(cfg_from_nulls.id, 1)
+        self.assertEqual(cfg_from_nulls.default_min_usd, 1000.0)
+        self.assertTrue(cfg_from_nulls.priority_outgoing_enabled)
+        self.assertEqual(cfg_from_nulls.priority_outgoing_min_usd, 500.0)
+        self.assertTrue(cfg_from_nulls.public_notifications_enabled)
+
+        # Explicit False is strictly respected
+        cfg_false = BotConfig.from_dict(
+            {
+                "admin_id": 1001,
+                "alert_chat_id": -100777,
+                "public_notifications_enabled": False,
+                "priority_outgoing_enabled": False,
+            }
+        )
+        self.assertFalse(cfg_false.public_notifications_enabled)
+        self.assertFalse(cfg_false.priority_outgoing_enabled)
+
+        # 2. PostgresDatabase lazily migrates missing public_notifications_enabled column on first query
+        migrated = False
+
+        class _LegacyConn:
+            async def execute(self, sql: str, *_a: Any) -> str:
+                nonlocal migrated
+                if "ADD COLUMN IF NOT EXISTS public_notifications_enabled" in sql:
+                    migrated = True
+                return "ALTER TABLE"
+
+            async def fetchrow(self, sql: str, *_a: Any) -> Any:
+                if not migrated and "public_notifications_enabled" in sql:
+                    raise RuntimeError('column "public_notifications_enabled" does not exist')
+                return {
+                    "id": 1,
+                    "admin_id": 1001,
+                    "alert_chat_id": -100777,
+                    "default_min_usd": 1000.0,
+                    "priority_outgoing_enabled": True,
+                    "priority_outgoing_min_usd": 500.0,
+                    "public_notifications_enabled": False,
+                    "updated_at": datetime.now(timezone.utc),
+                }
+
+        class _LegacyPool:
+            _closed = False
+
+            @asynccontextmanager
+            async def acquire(self) -> Any:
+                yield _LegacyConn()
+
+        pg_db = PostgresDatabase("postgresql://postgres:pw@localhost:5432/postgres", max_retries=1)
+        pg_db._pool = _LegacyPool()
+        loaded_cfg = await pg_db.get_bot_config()
+        self.assertTrue(migrated)
+        assert loaded_cfg is not None
+        self.assertFalse(loaded_cfg.public_notifications_enabled)
+
+        # 3. Startup refresh_admin_cache warms public_notifications_enabled=False & alert_chat_id so DB blip never leaks!
+        settings = Settings(
+            telegram_bot_token="dummy",
+            admin_id=1001,
+            alert_chat_id=1001,
+            database_url="postgresql://postgres:pass@localhost:5432/postgres",
+            public_notifications_enabled=True,  # Env default is True, but DB has False + custom chat!
+        )
+        db = InMemoryDatabase(admin_id=1001, alert_chat_id=-100999)
+        await db.update_bot_config(alert_chat_id=-100999, public_notifications_enabled=False)
+        await db.upsert_bot_user(chat_id=7777, username="pub", first_name="Pub", is_active=True)
+        saved_w = await db.upsert_watched_wallet(
+            WatchedWallet(
+                id=None,
+                chain="bsc",
+                wallet_address="0x3333333333333333333333333333333333333333",
+                label="Vault",
+                target_tokens=["ALL"],
+                min_usd_threshold=500.0,
+            )
+        )
+        pe = PriceEngine(chains=settings.chains)
+
+        async def _noop(_a: LiquidityAlert) -> bool:
+            return True
+
+        w3 = Web3LiquidityMonitor(chains=settings.chains, db=db, price_engine=pe, alert_callback=_noop)
+        bot = TelegramAdminBot(
+            settings=settings, db=db, monitor=w3, watchdog=WatchdogSupervisor(db=db)
+        )
+        await bot.refresh_admin_cache()
+        self.assertFalse(bot._cached_public_notifications_enabled)
+        self.assertEqual(bot._cached_primary_chat_id, -100999)
+
+        # Simulate DB outage on bot_config during broadcast & public user status check
+        orig_get_cfg = db.get_bot_config
+
+        async def _failing_get_cfg() -> Any:
+            raise RuntimeError("transient DB blip")
+
+        db.get_bot_config = _failing_get_cfg  # type: ignore[method-assign]
+        recipients = await bot._build_broadcast_recipients(include_all_admins=False)
+        # MUST NOT leak to public user 7777; MUST keep custom alert_chat_id -100999!
+        self.assertEqual(recipients, [(-100999, False)])
+
+        # _render_public_user_text also survives transient DB blip cleanly
+        pub_txt = await bot._render_public_user_text("Pub", is_active=True)
+        self.assertIn("Currently paused by administrators", pub_txt)
+        db.get_bot_config = orig_get_cfg  # type: ignore[method-assign]
+
+        # 4. Null effective_message / callback_query and stale legacy wal:tx callbacks never crash
+        class _NullUpdate:
+            effective_user = type("_U", (), {"id": 1001})()
+            effective_message = None
+            callback_query = None
+
+        await bot._cmd_public_notifications(_NullUpdate(), None)  # type: ignore[arg-type]
+        await bot._cmd_nfxcf_count(_NullUpdate(), None)  # type: ignore[arg-type]
+        await bot._on_callback(_NullUpdate(), None)  # type: ignore[arg-type]
+
+        class _Btn:
+            def __init__(self, text: str, callback_data: str = "") -> None:
+                self.text = text
+                self.callback_data = callback_data
+
+        class _Markup:
+            def __init__(self, rows: list[list[Any]]) -> None:
+                self.inline_keyboard = rows
+
+        class _StaleQuery:
+            def __init__(self, data: str) -> None:
+                self.data = data
+                self.edits: list[str] = []
+
+            async def answer(self, *_a: Any, **_kw: Any) -> None:
+                return None
+
+            async def edit_message_text(self, text: str = "", **_kw: Any) -> None:
+                self.edits.append(text)
+
+        with patch.object(tg_mod, "InlineKeyboardButton", _Btn), patch.object(
+            tg_mod, "InlineKeyboardMarkup", _Markup
+        ):
+            assert saved_w.id is not None
+            sq = _StaleQuery(f"wal:tx:{saved_w.id}:24:0")
+            stale_upd = type(
+                "_U2",
+                (),
+                {
+                    "effective_user": type("_User", (), {"id": 1001})(),
+                    "effective_message": None,
+                    "callback_query": sq,
+                },
+            )()
+            await bot._on_callback(stale_upd, None)  # type: ignore[arg-type]
+            self.assertTrue(any("Target Wallet Details" in e for e in sq.edits))
+
+            # nFXCF nav keyboard includes Main Menu return button for admins
+            nfxcf_kb = bot._nfxcf_nav_keyboard("count")
+            nfxcf_cbs = [b.callback_data for row in nfxcf_kb.inline_keyboard for b in row]
+            self.assertIn("menu:home", nfxcf_cbs)
+
+            # Toggling public notifications clears any stale active text flow
+            bot._flows[1001] = tg_mod._AdminFlowState(mode="set_default_min")
+            tq = _StaleQuery("set:pub_toggle")
+            tog_upd = type(
+                "_U3",
+                (),
+                {
+                    "effective_user": type("_User", (), {"id": 1001})(),
+                    "effective_message": None,
+                    "callback_query": tq,
+                },
+            )()
+            await bot._on_callback(tog_upd, None)  # type: ignore[arg-type]
+            self.assertNotIn(1001, bot._flows)
 
 
 if __name__ == "__main__":

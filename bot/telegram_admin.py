@@ -27,7 +27,6 @@ from bot.models import (
     TokenMetadata,
     TrackedAsset,
     WalletAlert,
-    WalletWindowReport,
     WatchedToken,
     WatchedWallet,
     utc_now_iso,
@@ -356,57 +355,6 @@ def format_priority_outgoing_alert_html(alert: WalletAlert) -> str:
     return "\n".join(lines)
 
 
-def format_wallet_window_report_html(
-    report: WalletWindowReport,
-    *,
-    target_tokens_label: Optional[str] = None,
-) -> str:
-    """Render an ultra-clean, count-only 24h / 48h / 72h Target Wallet Activity Summary."""
-    title_addr = (
-        f"{esc(report.wallet_label)} (<code>{esc(short_addr(report.wallet_address))}</code>)"
-        if report.wallet_label
-        else f"<code>{esc(short_addr(report.wallet_address))}</code>"
-    )
-    total_cnt = report.total_count if report.total_count else (len(report.incoming) + len(report.outgoing))
-    in_cnt = report.incoming_count if (report.incoming_count or not report.incoming) else len(report.incoming)
-    out_cnt = report.outgoing_count if (report.outgoing_count or not report.outgoing) else len(report.outgoing)
-    special_cnt = report.special_outgoing_gt_100_count
-
-    wallet_link = f'<a href="{esc(report.explorer_url)}/address/{esc(report.wallet_address)}">Explorer</a>'
-    footer_lines: list[str] = []
-    if report.to_block > 0:
-        span_blocks = max(0, report.to_block - report.from_block)
-        footer_lines.append(
-            f"🧱 <i>Last {report.hours}h · Blocks {report.from_block:,} → {report.to_block:,} ({span_blocks:,} blks)</i>"
-        )
-    else:
-        footer_lines.append(f"⚡ <i>Indexed DB Summary (Last {report.hours}h)</i>")
-    if report.note:
-        prefix = "⚠️" if report.timed_out else "ℹ️"
-        footer_lines.append(f"{prefix} <i>{esc(report.note)}</i>")
-
-    lines = [
-        f"📊 <b>Wallet Summary — Last {report.hours} Hours</b>  ·  <b>{esc(report.chain_name)}</b>",
-        "━━━━━━━━━━━━━━━━━━",
-        f"🎯 <b>Wallet:</b> {title_addr} ({wallet_link})",
-        f"📄 <code>{esc(report.wallet_address)}</code>",
-    ]
-    if target_tokens_label:
-        lines.append(f"🪙 <b>Target Filter:</b> {esc(target_tokens_label)}")
-    lines.extend(
-        [
-            "",
-            f"🔢 <b>Total Transactions:</b> <b>{total_cnt:,}</b>",
-            f"📥 <b>Total Incoming:</b> <b>{in_cnt:,}</b>",
-            f"📤 <b>Total Outgoing:</b> <b>{out_cnt:,}</b>",
-            f"🔥 <b>Special Outgoing (&gt;$100 USD):</b> <b>{special_cnt:,}</b>",
-            "━━━━━━━━━━━━━━━━━━",
-            *footer_lines,
-        ]
-    )
-    return "\n".join(lines)
-
-
 def _is_permanent_delivery_error(exc: Exception) -> bool:
     """Detect Telegram errors indicating a user blocked the bot or deleted their account."""
     if isinstance(exc, Forbidden):
@@ -472,6 +420,9 @@ class TelegramAdminBot:
         self._last_quick_checks: dict[int, tuple[str, str]] = {}
         self._delegated_admin_ids: set[int] = set()
         self._cached_primary_chat_id: int = int(settings.alert_chat_id)
+        self._cached_public_notifications_enabled: bool = bool(
+            settings.public_notifications_enabled
+        )
         self._cached_active_user_ids: list[int] = []
         self._broadcast_tasks: set[asyncio.Task[Any]] = set()
         self._broadcast_sem = asyncio.Semaphore(BROADCAST_CONCURRENCY)
@@ -518,12 +469,21 @@ class TelegramAdminBot:
         return user_id is not None and int(user_id) == int(self._settings.admin_id)
 
     async def refresh_admin_cache(self) -> set[int]:
-        """Reload delegated admin IDs from Postgres into memory."""
+        """Reload delegated admin IDs and core bot_config flags from Postgres into memory."""
         try:
             admins = await self._db.list_bot_admins()
             self._delegated_admin_ids = {int(a.user_id) for a in admins}
         except Exception as exc:
             logger.debug("Failed to refresh bot_admins cache", extra={"ctx": {"error": str(exc)}})
+        try:
+            cfg = await self._db.get_bot_config()
+            if cfg is not None:
+                self._cached_primary_chat_id = int(cfg.alert_chat_id)
+                self._cached_public_notifications_enabled = bool(
+                    cfg.public_notifications_enabled
+                )
+        except Exception as exc:
+            logger.debug("Failed to warm bot_config cache", extra={"ctx": {"error": str(exc)}})
         return self._delegated_admin_ids
 
     async def is_admin(self, user_id: Optional[int]) -> bool:
@@ -955,28 +915,38 @@ class TelegramAdminBot:
     ) -> list[tuple[int, bool]]:
         """Build ordered, deduplicated `(chat_id, is_user_dm)` recipient list with DB-blip cache fallback."""
         primary_chat_id = self._cached_primary_chat_id
+        public_enabled = self._cached_public_notifications_enabled
         try:
             cfg = await self._db.get_bot_config()
             if cfg is not None:
                 primary_chat_id = int(cfg.alert_chat_id)
                 self._cached_primary_chat_id = primary_chat_id
+                public_enabled = bool(cfg.public_notifications_enabled)
+                self._cached_public_notifications_enabled = public_enabled
         except Exception as exc:
             logger.warning(
                 "Failed to load bot_config for broadcast; using cached alert_chat_id",
-                extra={"ctx": {"error": str(exc)[:120], "fallback_chat_id": primary_chat_id}},
+                extra={
+                    "ctx": {
+                        "error": str(exc)[:120],
+                        "fallback_chat_id": primary_chat_id,
+                        "public_notifications_enabled": public_enabled,
+                    }
+                },
             )
 
-        active_user_ids: list[int]
-        try:
-            active_users = await self._db.list_active_bot_users()
-            active_user_ids = [int(u.chat_id) for u in active_users]
-            self._cached_active_user_ids = list(active_user_ids)
-        except Exception as exc:
-            active_user_ids = list(self._cached_active_user_ids)
-            logger.warning(
-                "Failed to load opted-in bot_users; using cached subscriber list",
-                extra={"ctx": {"error": str(exc)[:120], "cached_users": len(active_user_ids)}},
-            )
+        active_user_ids: list[int] = []
+        if public_enabled:
+            try:
+                active_users = await self._db.list_active_bot_users()
+                active_user_ids = [int(u.chat_id) for u in active_users]
+                self._cached_active_user_ids = list(active_user_ids)
+            except Exception as exc:
+                active_user_ids = list(self._cached_active_user_ids)
+                logger.warning(
+                    "Failed to load opted-in bot_users; using cached subscriber list",
+                    extra={"ctx": {"error": str(exc)[:120], "cached_users": len(active_user_ids)}},
+                )
 
         user_dm_ids = set(active_user_ids)
         target_ids: list[int] = [primary_chat_id]
@@ -995,7 +965,8 @@ class TelegramAdminBot:
                     extra={"ctx": {"error": str(exc)[:120]}},
                 )
 
-        target_ids.extend(active_user_ids)
+        if public_enabled:
+            target_ids.extend(active_user_ids)
         ordered_unique = list(dict.fromkeys(target_ids))
         return [(cid, cid in user_dm_ids) for cid in ordered_unique]
 
@@ -1062,7 +1033,8 @@ class TelegramAdminBot:
         app.add_handler(CommandHandler("admin", self._cmd_admin))
         app.add_handler(CommandHandler("live", self._cmd_live))
         app.add_handler(CommandHandler("health", self._cmd_health))
-        # Isolated nFXCF Participant Counter commands (read-only DB queries, Bengali replies)
+        app.add_handler(CommandHandler("public", self._cmd_public_notifications))
+        # Isolated nFXCF Participant Counter commands (Admin-only, read-only DB queries, Bengali replies)
         app.add_handler(CommandHandler("count", self._cmd_nfxcf_count))
         app.add_handler(CommandHandler("nfxcf", self._cmd_nfxcf_count))
         app.add_handler(CommandHandler("today", self._cmd_nfxcf_today))
@@ -1165,8 +1137,6 @@ class TelegramAdminBot:
             [InlineKeyboardButton(toggle_label, callback_data="usr:toggle")],
             [InlineKeyboardButton("🔄 Refresh Status", callback_data="usr:status")],
         ]
-        if self._nfxcf_monitor is not None:
-            rows.append([InlineKeyboardButton("📊 nFXCF কাউন্টার", callback_data="nfxcf:count")])
         return InlineKeyboardMarkup(rows)
 
     def _nfxcf_nav_keyboard(self, active: str = "count") -> Any:
@@ -1192,6 +1162,7 @@ class TelegramAdminBot:
                     InlineKeyboardButton("🔄 রিফ্রেশ", callback_data=f"nfxcf:{active}"),
                     InlineKeyboardButton("❓ সাহায্য", callback_data="nfxcf:help"),
                 ],
+                [InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:home")],
             ]
         )
 
@@ -1225,6 +1196,11 @@ class TelegramAdminBot:
         default_min = cfg.default_min_usd if cfg else self._settings.default_min_usd
         prio_on = cfg.priority_outgoing_enabled if cfg else self._settings.priority_outgoing_enabled
         prio_min = cfg.priority_outgoing_min_usd if cfg else self._settings.priority_outgoing_min_usd
+        pub_on = (
+            cfg.public_notifications_enabled
+            if cfg
+            else self._settings.public_notifications_enabled
+        )
         chains_str = ", ".join(c.name for c in self._settings.chains.values())
         role_badge = "👑 Owner" if is_owner else "🛡️ Admin"
 
@@ -1234,6 +1210,7 @@ class TelegramAdminBot:
             f"📋 <b>DEX Watchlist:</b> {active_tokens} active / {len(tokens)} total\n"
             f"🎯 <b>Target Wallets:</b> {active_wallets} active / {len(wallets)} total\n"
             f"👥 <b>DM Subscribers:</b> {active_users} active / {total_users} total\n"
+            f"📣 <b>Public Notifications:</b> {'🟢 ON' if pub_on else '🔴 OFF'}\n"
             f"🛡️ <b>Delegated Admins:</b> {len(admins)}\n"
             f"🚨 <b>Priority Outgoing:</b> {'🟢 ON' if prio_on else '🔴 OFF'} (≥ {fmt_usd(prio_min)})\n"
             f"📢 <b>Alert Chat ID:</b> <code>{alert_chat}</code>\n"
@@ -1243,7 +1220,18 @@ class TelegramAdminBot:
         )
 
     async def _render_public_user_text(self, first_name: Optional[str], is_active: bool) -> str:
-        tokens = await self._db.list_watched_tokens(active_only=True)
+        try:
+            tokens = await self._db.list_watched_tokens(active_only=True)
+        except Exception:
+            tokens = []
+        pub_on = self._cached_public_notifications_enabled
+        try:
+            cfg = await self._db.get_bot_config()
+            if cfg is not None:
+                pub_on = bool(cfg.public_notifications_enabled)
+                self._cached_public_notifications_enabled = pub_on
+        except Exception:
+            pass
         greeting = f"Hi <b>{esc(first_name)}</b>!" if first_name else "Welcome!"
         status_line = (
             "🔔 <b>Inbox Alerts:</b> <b>ACTIVE</b> — You will receive real-time DM notifications "
@@ -1251,10 +1239,15 @@ class TelegramAdminBot:
             if is_active
             else "🔕 <b>Inbox Alerts:</b> <b>PAUSED</b> — Tap below or send /start anytime to resume."
         )
+        pub_notice = (
+            ""
+            if pub_on
+            else "\n⚠️ <b>Public Broadcasts:</b> Currently paused by administrators."
+        )
         return (
             f"💧 <b>Crypto Liquidity Radar</b>\n\n"
             f"{greeting}\n"
-            f"{status_line}\n\n"
+            f"{status_line}{pub_notice}\n\n"
             f"📡 <b>Currently Monitored Tokens:</b> <b>{len(tokens)}</b>\n"
             f"Commands: /start (enable alerts) · /stop (pause alerts)"
         )
@@ -1263,7 +1256,7 @@ class TelegramAdminBot:
         try:
             await query.edit_message_text(
                 text=text,
-                parse_mode=ParseMode.HTML,
+                parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
                 reply_markup=reply_markup,
                 disable_web_page_preview=True,
             )
@@ -1413,8 +1406,98 @@ class TelegramAdminBot:
             reply_markup=kb,
         )
 
+    async def _cmd_public_notifications(
+        self, update: Any, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Admin-only command to view or toggle global Public User Notifications ON/OFF."""
+        if await self._deny_if_not_admin(update):
+            return
+        if update.effective_message is None:
+            return
+        parse_mode = ParseMode.HTML if ParseMode is not None else "HTML"
+        args = [str(a).strip().lower() for a in (getattr(context, "args", None) or []) if str(a).strip()]
+        try:
+            cfg = await self._db.get_bot_config()
+            current = (
+                bool(cfg.public_notifications_enabled)
+                if cfg is not None
+                else self._cached_public_notifications_enabled
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to load bot_config in /public command",
+                extra={"ctx": {"error": str(exc)[:120]}},
+            )
+            current = self._cached_public_notifications_enabled
+
+        action = args[0] if args else "status"
+        desired_state: Optional[bool] = None
+        if action in ("on", "enable", "enabled", "1", "true"):
+            desired_state = True
+        elif action in ("off", "disable", "disabled", "0", "false"):
+            desired_state = False
+        elif action == "toggle":
+            desired_state = not current
+
+        if desired_state is not None:
+            try:
+                await self._db.update_bot_config(public_notifications_enabled=desired_state)
+                self._cached_public_notifications_enabled = desired_state
+            except Exception as exc:
+                logger.warning(
+                    "Failed to persist public_notifications_enabled in /public command",
+                    extra={"ctx": {"error": str(exc)[:120]}},
+                )
+                await update.effective_message.reply_text(
+                    text=f"❌ Failed to update Public Notifications setting: {esc(exc)}",
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=True,
+                )
+                return
+            new_state = desired_state
+            status_line = (
+                "✅ <b>Public Notifications turned 🟢 ON.</b>"
+                if new_state
+                else "🔕 <b>Public Notifications turned 🔴 OFF.</b>"
+            )
+        else:
+            new_state = current
+            badge = "🟢 ON" if new_state else "🔴 OFF"
+            status_line = f"📣 <b>Public Notifications:</b> {badge}"
+
+        try:
+            active_users, total_users = await self._db.count_bot_users()
+        except Exception:
+            active_users, total_users = 0, 0
+        text = (
+            f"{status_line}\n\n"
+            f"👥 <b>Opted-In Public Users:</b> {active_users} active / {total_users} total\n"
+            "• When <b>ON</b>, opted-in public users receive configured alerts.\n"
+            "• When <b>OFF</b>, public users do not receive alerts (admin & primary alert chat remain active).\n\n"
+            "Usage: <code>/public on</code> · <code>/public off</code> · <code>/public toggle</code>"
+        )
+        kb = None
+        if InlineKeyboardButton is not None and InlineKeyboardMarkup is not None:
+            btn_label = (
+                "🔕 Turn OFF Public Notifications"
+                if new_state
+                else "📣 Turn ON Public Notifications"
+            )
+            kb = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton(btn_label, callback_data="set:pub_toggle")],
+                    [InlineKeyboardButton("⚙️ Bot & Alert Settings", callback_data="menu:settings")],
+                ]
+            )
+        await update.effective_message.reply_text(
+            text=text,
+            parse_mode=parse_mode,
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+
     # -------------------------------------------------------------------------
-    # Isolated nFXCF Participant Counter Command Handlers (Bengali, Read-Only DB)
+    # Isolated nFXCF Participant Counter Command Handlers (Admin-Only, Bengali, Read-Only DB)
     # -------------------------------------------------------------------------
     async def _render_nfxcf_view(self, view: str) -> tuple[str, Any]:
         if view == "help":
@@ -1435,6 +1518,10 @@ class TelegramAdminBot:
         return format_nfxcf_count_bn(metrics), self._nfxcf_nav_keyboard("count")
 
     async def _cmd_nfxcf_count(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self._deny_if_not_admin(update):
+            return
+        if update.effective_message is None:
+            return
         text, kb = await self._render_nfxcf_view("count")
         await update.effective_message.reply_text(
             text=text,
@@ -1444,6 +1531,10 @@ class TelegramAdminBot:
         )
 
     async def _cmd_nfxcf_today(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self._deny_if_not_admin(update):
+            return
+        if update.effective_message is None:
+            return
         text, kb = await self._render_nfxcf_view("today")
         await update.effective_message.reply_text(
             text=text,
@@ -1453,6 +1544,10 @@ class TelegramAdminBot:
         )
 
     async def _cmd_nfxcf_reward(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self._deny_if_not_admin(update):
+            return
+        if update.effective_message is None:
+            return
         text, kb = await self._render_nfxcf_view("reward")
         await update.effective_message.reply_text(
             text=text,
@@ -1462,6 +1557,10 @@ class TelegramAdminBot:
         )
 
     async def _cmd_nfxcf_help(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await self._deny_if_not_admin(update):
+            return
+        if update.effective_message is None:
+            return
         text, kb = await self._render_nfxcf_view("help")
         await update.effective_message.reply_text(
             text=text,
@@ -1624,15 +1723,23 @@ class TelegramAdminBot:
                 default_min_usd=self._settings.default_min_usd,
                 priority_outgoing_enabled=self._settings.priority_outgoing_enabled,
                 priority_outgoing_min_usd=self._settings.priority_outgoing_min_usd,
+                public_notifications_enabled=self._settings.public_notifications_enabled,
             )
         active_users, total_users = await self._db.count_bot_users()
         prio_badge = "🟢 ON" if cfg.priority_outgoing_enabled else "🔴 OFF"
         prio_btn = "🔕 Disable Priority Outgoing" if cfg.priority_outgoing_enabled else "🚨 Enable Priority Outgoing"
+        pub_badge = "🟢 ON" if cfg.public_notifications_enabled else "🔴 OFF"
+        pub_btn = (
+            "🔕 Disable Public Notifications"
+            if cfg.public_notifications_enabled
+            else "📣 Enable Public Notifications"
+        )
         text = (
             "⚙️ <b>Bot & Alert Settings</b>\n\n"
             f"👑 <b>Owner ID:</b> <code>{cfg.admin_id}</code>\n"
             f"📢 <b>Primary Alert Chat ID:</b> <code>{cfg.alert_chat_id}</code>\n"
             f"👥 <b>Opted-In User DMs:</b> {active_users} active / {total_users} total\n"
+            f"📣 <b>Public Notifications:</b> {pub_badge}\n"
             f"🎯 <b>Global Default Min USD:</b> <b>{fmt_usd(cfg.default_min_usd)}</b>\n"
             f"🚨 <b>Priority Outgoing Alerts:</b> {prio_badge}\n"
             f"⚡ <b>Priority Outgoing Min USD:</b> <b>{fmt_usd(cfg.priority_outgoing_min_usd)}</b>\n"
@@ -1643,6 +1750,9 @@ class TelegramAdminBot:
                 [
                     InlineKeyboardButton("📢 Update Alert Chat ID", callback_data="set:alert_chat"),
                     InlineKeyboardButton("💵 Update Default Min USD", callback_data="set:default_min"),
+                ],
+                [
+                    InlineKeyboardButton(pub_btn, callback_data="set:pub_toggle"),
                 ],
                 [
                     InlineKeyboardButton(prio_btn, callback_data="set:prio_toggle"),
@@ -1769,16 +1879,10 @@ class TelegramAdminBot:
             f"🪙 <b>Target Tokens:</b> {esc(targets_str)}\n"
             f"📥 <b>Inflow Min Threshold:</b> <b>{fmt_usd(w.min_usd_threshold)}</b>\n"
             f"🚨 <b>Priority Outgoing:</b> {prio_status}\n"
-            f"🧱 <b>Last Synced Block:</b> <code>{w.last_checked_block:,}</code>\n\n"
-            "Select a time window below to inspect recent Incoming & Outgoing transactions:"
+            f"🧱 <b>Last Synced Block:</b> <code>{w.last_checked_block:,}</code>"
         )
         kb = InlineKeyboardMarkup(
             [
-                [
-                    InlineKeyboardButton("🕒 24 Hours", callback_data=f"wal:tx:{w.id}:24:{page}"),
-                    InlineKeyboardButton("🕒 48 Hours", callback_data=f"wal:tx:{w.id}:48:{page}"),
-                    InlineKeyboardButton("🕒 72 Hours", callback_data=f"wal:tx:{w.id}:72:{page}"),
-                ],
                 [
                     InlineKeyboardButton(toggle_label, callback_data=f"wal:toggle:{w.id}:{page}"),
                     InlineKeyboardButton("💵 Inflow USD", callback_data=f"wal:thresh:{w.id}:{page}"),
@@ -1930,6 +2034,8 @@ class TelegramAdminBot:
     # -------------------------------------------------------------------------
     async def _on_callback(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
+        if query is None:
+            return
         data = str(query.data or "")
         parts = data.split(":")
 
@@ -1957,8 +2063,10 @@ class TelegramAdminBot:
             await self._safe_edit(query, text, self._public_user_keyboard(is_active=new_active))
             return
 
-        # 1b. Isolated nFXCF Participant Counter navigation callbacks (read-only DB views)
+        # 1b. Isolated nFXCF Participant Counter navigation callbacks (Admin-only, read-only DB views)
         if parts[0] == "nfxcf" and len(parts) == 2:
+            if await self._deny_if_not_admin(update):
+                return
             await query.answer()
             view = parts[1] if parts[1] in ("count", "today", "reward", "help") else "count"
             text, kb = await self._render_nfxcf_view(view)
@@ -2348,61 +2456,11 @@ class TelegramAdminBot:
                 await self._safe_edit(query, text, kb)
                 return
 
-            if w_action == "tx" and len(parts) >= 4:
-                hours = int(parts[3])
-                page = int(parts[4]) if len(parts) >= 5 else 0
-                w = await self._db.get_watched_wallet_by_id(wallet_id)
-                if not w:
-                    return
-                if w.chain.lower() not in self._settings.chains:
-                    kb = InlineKeyboardMarkup(
-                        [[InlineKeyboardButton("⬅️ Wallet Details", callback_data=f"wal:view:{wallet_id}:{page}")]]
-                    )
-                    await self._safe_edit(
-                        query,
-                        f"⚠️ Chain <b>{esc(w.chain.upper())}</b> is currently disabled in <code>ENABLED_CHAINS</code>.",
-                        kb,
-                    )
-                    return
-                await self._safe_edit(
-                    query,
-                    f"⏳ Fetching <b>{hours}h</b> summary for "
-                    f"<code>{esc(short_addr(w.wallet_address))}</code>…",
-                )
-                report = await self._monitor.fetch_wallet_window_report(
-                    w.chain,
-                    w.wallet_address,
-                    hours=hours,
-                    target_tokens=w.target_tokens,
-                    wallet_label=w.label,
-                )
-                report_html = format_wallet_window_report_html(
-                    report,
-                    target_tokens_label=self._format_wallet_targets_label(w.chain, w.target_tokens),
-                )
-                kb = InlineKeyboardMarkup(
-                    [
-                        [
-                            InlineKeyboardButton(
-                                f"{'• ' if hours == 24 else ''}24h",
-                                callback_data=f"wal:tx:{wallet_id}:24:{page}",
-                            ),
-                            InlineKeyboardButton(
-                                f"{'• ' if hours == 48 else ''}48h",
-                                callback_data=f"wal:tx:{wallet_id}:48:{page}",
-                            ),
-                            InlineKeyboardButton(
-                                f"{'• ' if hours == 72 else ''}72h",
-                                callback_data=f"wal:tx:{wallet_id}:72:{page}",
-                            ),
-                        ],
-                        [
-                            InlineKeyboardButton("🔄 Refresh", callback_data=f"wal:tx:{wallet_id}:{hours}:{page}"),
-                            InlineKeyboardButton("⬅️ Wallet Details", callback_data=f"wal:view:{wallet_id}:{page}"),
-                        ],
-                    ]
-                )
-                await self._safe_edit(query, report_html, kb)
+            if w_action == "tx":
+                # Gracefully handle stale legacy 24h/48h/72h buttons from pre-upgrade messages
+                legacy_page = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 0
+                text, kb = await self._build_wallet_detail_view(wallet_id, legacy_page)
+                await self._safe_edit(query, text, kb)
                 return
 
             if w_action == "delask":
@@ -2614,6 +2672,7 @@ class TelegramAdminBot:
             if setting_action == "alert_chat_self":
                 self._flows.pop(uid, None)
                 await self._db.update_bot_config(alert_chat_id=uid)
+                self._cached_primary_chat_id = uid
                 text, kb = await self._build_settings_view()
                 await self._safe_edit(query, text, kb)
                 return
@@ -2631,7 +2690,31 @@ class TelegramAdminBot:
                 )
                 return
 
+            if setting_action == "pub_toggle":
+                self._flows.pop(uid, None)
+                try:
+                    cfg = await self._db.get_bot_config()
+                    cur = (
+                        bool(cfg.public_notifications_enabled)
+                        if cfg is not None
+                        else self._cached_public_notifications_enabled
+                    )
+                    new_state = not cur
+                    await self._db.update_bot_config(public_notifications_enabled=new_state)
+                    self._cached_public_notifications_enabled = new_state
+                    status_note = ""
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to toggle public_notifications_enabled",
+                        extra={"ctx": {"error": str(exc)[:120]}},
+                    )
+                    status_note = f"\n\n❌ Failed to save setting: {esc(exc)}"
+                text, kb = await self._build_settings_view()
+                await self._safe_edit(query, f"{text}{status_note}", kb)
+                return
+
             if setting_action == "prio_toggle":
+                self._flows.pop(uid, None)
                 cfg = await self._db.get_bot_config()
                 cur = cfg.priority_outgoing_enabled if cfg else self._settings.priority_outgoing_enabled
                 await self._db.update_bot_config(priority_outgoing_enabled=not cur)
@@ -2665,18 +2748,21 @@ class TelegramAdminBot:
             if setting_action == "test_alert":
                 cfg = await self._db.get_bot_config()
                 target_chat = cfg.alert_chat_id if cfg else self._settings.alert_chat_id
-                try:
-                    await self._app.bot.send_message(
-                        chat_id=target_chat,
-                        text=(
-                            "🧪 <b>Liquidity Radar Test Alert</b>\n\n"
-                            "✅ Your alert channel is properly connected and receiving messages."
-                        ),
-                        parse_mode=ParseMode.HTML,
-                    )
-                    status_note = f"✅ Test alert delivered to <code>{target_chat}</code>."
-                except Exception as exc:
-                    status_note = f"❌ Failed to send to <code>{target_chat}</code>: {esc(exc)}"
+                if self._app is None:
+                    status_note = "⚠️ Bot transport is currently reconnecting; please retry."
+                else:
+                    try:
+                        await self._app.bot.send_message(
+                            chat_id=target_chat,
+                            text=(
+                                "🧪 <b>Liquidity Radar Test Alert</b>\n\n"
+                                "✅ Your alert channel is properly connected and receiving messages."
+                            ),
+                            parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
+                        )
+                        status_note = f"✅ Test alert delivered to <code>{target_chat}</code>."
+                    except Exception as exc:
+                        status_note = f"❌ Failed to send to <code>{target_chat}</code>: {esc(exc)}"
                 text, kb = await self._build_settings_view()
                 await self._safe_edit(query, f"{text}\n\n{status_note}", kb)
                 return
@@ -2844,6 +2930,7 @@ class TelegramAdminBot:
                 return
             self._flows.pop(uid, None)
             await self._db.update_bot_config(alert_chat_id=chat_id)
+            self._cached_primary_chat_id = chat_id
             settings_text, kb = await self._build_settings_view()
             await update.effective_message.reply_text(
                 text=f"✅ Alert Chat ID updated!\n\n{settings_text}",
@@ -3189,10 +3276,9 @@ class TelegramAdminBot:
         kb = InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("🕒 24h Activity", callback_data=f"wal:tx:{saved.id}:24:0"),
                     InlineKeyboardButton("🎯 Target Wallets", callback_data="menu:wallets:0"),
+                    InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home"),
                 ],
-                [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:home")],
             ]
         )
         if edit_msg is not None:

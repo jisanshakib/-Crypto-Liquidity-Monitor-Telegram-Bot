@@ -54,13 +54,14 @@ CREATE INDEX IF NOT EXISTS idx_processed_events_token
 
 -- 3. Bot Configuration Singleton Table
 CREATE TABLE IF NOT EXISTS public.bot_config (
-    id                          INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    admin_id                    BIGINT NOT NULL,
-    alert_chat_id               BIGINT NOT NULL,
-    default_min_usd             DOUBLE PRECISION NOT NULL DEFAULT 1000.0,
-    priority_outgoing_enabled   BOOLEAN NOT NULL DEFAULT TRUE,
-    priority_outgoing_min_usd   DOUBLE PRECISION NOT NULL DEFAULT 500.0,
-    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id                              INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    admin_id                        BIGINT NOT NULL,
+    alert_chat_id                   BIGINT NOT NULL,
+    default_min_usd                 DOUBLE PRECISION NOT NULL DEFAULT 1000.0,
+    priority_outgoing_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+    priority_outgoing_min_usd       DOUBLE PRECISION NOT NULL DEFAULT 500.0,
+    public_notifications_enabled    BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- Safe idempotent migration for existing deployments
@@ -68,6 +69,8 @@ ALTER TABLE public.bot_config
     ADD COLUMN IF NOT EXISTS priority_outgoing_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE public.bot_config
     ADD COLUMN IF NOT EXISTS priority_outgoing_min_usd DOUBLE PRECISION NOT NULL DEFAULT 500.0;
+ALTER TABLE public.bot_config
+    ADD COLUMN IF NOT EXISTS public_notifications_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 
 
 -- 4. Worker Heartbeats & Self-Healing Telemetry Table
@@ -125,7 +128,7 @@ CREATE INDEX IF NOT EXISTS idx_watched_wallets_active_chain
     ON public.watched_wallets (chain, is_active);
 
 
--- 8. Deduplicated Wallet Inflow / Outflow Events Table (Alerts + 24h/48h/72h History)
+-- 8. Deduplicated Wallet Inflow / Outflow Events Table
 CREATE TABLE IF NOT EXISTS public.wallet_events (
     id                      BIGSERIAL PRIMARY KEY,
     event_key               TEXT NOT NULL UNIQUE,

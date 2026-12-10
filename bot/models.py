@@ -181,18 +181,25 @@ class BotConfig:
     default_min_usd: float = 1000.0
     priority_outgoing_enabled: bool = True
     priority_outgoing_min_usd: float = 500.0
+    public_notifications_enabled: bool = True
     id: int = 1
     updated_at: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BotConfig":
+        id_raw = data.get("id")
+        default_min_raw = data.get("default_min_usd")
+        prio_enabled_raw = data.get("priority_outgoing_enabled")
+        prio_min_raw = data.get("priority_outgoing_min_usd")
+        pub_enabled_raw = data.get("public_notifications_enabled")
         return cls(
-            id=int(data.get("id", 1)),
+            id=int(id_raw) if id_raw is not None else 1,
             admin_id=int(data["admin_id"]),
             alert_chat_id=int(data["alert_chat_id"]),
-            default_min_usd=float(data.get("default_min_usd", 1000.0)),
-            priority_outgoing_enabled=bool(data.get("priority_outgoing_enabled", True)),
-            priority_outgoing_min_usd=float(data.get("priority_outgoing_min_usd", 500.0)),
+            default_min_usd=float(default_min_raw) if default_min_raw is not None else 1000.0,
+            priority_outgoing_enabled=True if prio_enabled_raw is None else bool(prio_enabled_raw),
+            priority_outgoing_min_usd=float(prio_min_raw) if prio_min_raw is not None else 500.0,
+            public_notifications_enabled=True if pub_enabled_raw is None else bool(pub_enabled_raw),
             updated_at=data.get("updated_at"),
         )
 
@@ -312,47 +319,6 @@ class WalletAlert:
     block_number: int
     block_timestamp: str
     explorer_url: str
-
-
-@dataclass
-class WalletTransferRecord:
-    """Single incoming or outgoing transfer item in a 24h/48h/72h wallet window report."""
-
-    direction: str  # "IN" | "OUT"
-    token_symbol: str
-    token_address: Optional[str]
-    amount: Decimal
-    amount_usd: Decimal
-    tx_hash: str
-    counterparty: Optional[str]
-    block_number: int
-    block_timestamp: str
-
-
-@dataclass
-class WalletWindowReport:
-    """Fast count-focused 24h / 48h / 72h activity summary for a target wallet."""
-
-    chain: str
-    chain_name: str
-    wallet_address: str
-    wallet_label: Optional[str]
-    hours: int
-    explorer_url: str
-    from_block: int
-    to_block: int
-    total_count: int = 0
-    incoming_count: int = 0
-    outgoing_count: int = 0
-    special_outgoing_gt_100_count: int = 0
-    timed_out: bool = False
-    incoming: list[WalletTransferRecord] = field(default_factory=list)
-    outgoing: list[WalletTransferRecord] = field(default_factory=list)
-    total_in_usd: Decimal = Decimal("0")
-    total_out_usd: Decimal = Decimal("0")
-    in_totals_by_token: dict[str, Decimal] = field(default_factory=dict)
-    out_totals_by_token: dict[str, Decimal] = field(default_factory=dict)
-    note: Optional[str] = None
 
 
 @dataclass

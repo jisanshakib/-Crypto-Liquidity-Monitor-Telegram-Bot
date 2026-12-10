@@ -159,7 +159,10 @@ class WatchdogSupervisor:
                 pass
             return
 
-        if (now - worker.last_owner_alert_mono) < self._owner_alert_cooldown:
+        if (
+            worker.last_owner_alert_mono > 0.0
+            and (now - worker.last_owner_alert_mono) < self._owner_alert_cooldown
+        ):
             return
         worker.last_owner_alert_mono = now
         worker.alerted_degraded = True

@@ -54,6 +54,7 @@ async def run_application(settings: Optional[Settings] = None) -> None:
             default_min_usd=cfg.default_min_usd,
             priority_outgoing_enabled=cfg.priority_outgoing_enabled,
             priority_outgoing_min_usd=cfg.priority_outgoing_min_usd,
+            public_notifications_enabled=cfg.public_notifications_enabled,
         )
         logger.info(
             "PostgreSQL connection pool verified and bot_config loaded",

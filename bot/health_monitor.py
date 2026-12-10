@@ -626,8 +626,10 @@ class PeriodicHealthMonitor:
         for comp, reason in current_issues.items():
             streak = self._failure_streaks.get(comp, 0) + 1
             self._failure_streaks[comp] = streak
-            last_sent = self._last_alert_mono.get(comp, 0.0)
-            if streak >= self._failure_threshold and (now - last_sent) >= self._alert_cooldown:
+            last_sent = self._last_alert_mono.get(comp)
+            if streak >= self._failure_threshold and (
+                last_sent is None or (now - last_sent) >= self._alert_cooldown
+            ):
                 self._last_alert_mono[comp] = now
                 self._alerted_components[comp] = reason
                 newly_alerting.append((comp, reason))

@@ -277,3 +277,59 @@ BEGIN
         END IF;
     END IF;
 END $$;
+
+
+-- =============================================================================
+-- 11. Isolated nFXCF (Plume FALX Structured Credit Facility) Tables
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS public.nfxcf_mint_events (
+    event_key           TEXT PRIMARY KEY,
+    tx_hash             TEXT NOT NULL,
+    log_index           INTEGER NOT NULL,
+    block_number        BIGINT NOT NULL,
+    block_timestamp     TIMESTAMPTZ NOT NULL,
+    recipient           TEXT NOT NULL,
+    amount_raw          NUMERIC(78, 0) NOT NULL,
+    amount_nfxcf        DOUBLE PRECISION NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_nfxcf_mint_events_recipient
+    ON public.nfxcf_mint_events (recipient);
+
+CREATE INDEX IF NOT EXISTS idx_nfxcf_mint_events_block
+    ON public.nfxcf_mint_events (block_number);
+
+CREATE INDEX IF NOT EXISTS idx_nfxcf_mint_events_ts
+    ON public.nfxcf_mint_events (block_timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS public.nfxcf_state (
+    id                      INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    last_scanned_block      BIGINT NOT NULL DEFAULT 26531541,
+    end_block               BIGINT,
+    last_milestone_alerted  INTEGER NOT NULL DEFAULT 0,
+    last_daily_summary_date TEXT,
+    final_report_sent       BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.nfxcf_mint_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.nfxcf_state ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'nfxcf_mint_events' AND policyname = 'service_role_all_nfxcf_mint_events'
+        ) THEN
+            CREATE POLICY service_role_all_nfxcf_mint_events ON public.nfxcf_mint_events
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_policies WHERE tablename = 'nfxcf_state' AND policyname = 'service_role_all_nfxcf_state'
+        ) THEN
+            CREATE POLICY service_role_all_nfxcf_state ON public.nfxcf_state
+                FOR ALL TO service_role USING (true) WITH CHECK (true);
+        END IF;
+    END IF;
+END $$;

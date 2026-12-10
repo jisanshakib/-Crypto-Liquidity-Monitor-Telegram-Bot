@@ -539,6 +539,13 @@ class Settings:
     # Internal operational/watchdog/health Telegram notifications muted by default (logged only)
     enable_internal_system_alerts: bool = False
 
+    # Isolated nFXCF (Plume FALX) participant-counter subsystem settings
+    nfxcf_enabled: bool = True
+    nfxcf_poll_interval_seconds: float = 600.0
+    nfxcf_chunk_size: int = 5000
+    nfxcf_chat_id: Optional[int] = None
+    nfxcf_eth_rpc_urls: list[str] = field(default_factory=list)
+
     # Chains
     chains: dict[str, ChainConfig] = field(default_factory=build_default_chains)
 
@@ -641,5 +648,19 @@ class Settings:
                 "ENABLE_INTERNAL_SYSTEM_ALERTS", "false"
             ).strip().lower()
             in ("1", "true", "yes"),
+            nfxcf_enabled=os.getenv("NFXCF_ENABLED", "true").strip().lower()
+            in ("1", "true", "yes"),
+            nfxcf_poll_interval_seconds=max(
+                60.0, _parse_float_env("NFXCF_POLL_INTERVAL_SECONDS", 600.0)
+            ),
+            nfxcf_chunk_size=max(
+                100, min(5000, _parse_int_env("NFXCF_CHUNK_SIZE", 5000))
+            ),
+            nfxcf_chat_id=(
+                int(os.getenv("NFXCF_CHAT_ID", "").strip())
+                if os.getenv("NFXCF_CHAT_ID", "").strip().lstrip("-").isdigit()
+                else None
+            ),
+            nfxcf_eth_rpc_urls=_parse_csv_env("NFXCF_ETH_RPC_URLS", []),
             chains=build_default_chains(),
         )

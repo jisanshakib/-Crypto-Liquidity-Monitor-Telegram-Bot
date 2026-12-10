@@ -13,6 +13,12 @@ from typing import Any, Optional
 
 from bot.config import Settings
 from bot.health_monitor import format_system_health_html
+from bot.nfxcf_monitor import (
+    format_nfxcf_count_bn,
+    format_nfxcf_help_bn,
+    format_nfxcf_reward_bn,
+    format_nfxcf_today_bn,
+)
 from bot.models import (
     BotConfig,
     DiscoveredPair,
@@ -453,12 +459,14 @@ class TelegramAdminBot:
         monitor: Web3LiquidityMonitor,
         watchdog: WatchdogSupervisor,
         health_monitor: Optional[Any] = None,
+        nfxcf_monitor: Optional[Any] = None,
     ) -> None:
         self._settings = settings
         self._db = db
         self._monitor = monitor
         self._watchdog = watchdog
         self._health_monitor = health_monitor
+        self._nfxcf_monitor = nfxcf_monitor
         self._app: Optional[Any] = None
         self._flows: dict[int, _AdminFlowState] = {}
         self._last_quick_checks: dict[int, tuple[str, str]] = {}
@@ -486,6 +494,9 @@ class TelegramAdminBot:
 
     def set_health_monitor(self, health_monitor: Any) -> None:
         self._health_monitor = health_monitor
+
+    def set_nfxcf_monitor(self, nfxcf_monitor: Any) -> None:
+        self._nfxcf_monitor = nfxcf_monitor
 
     def get_delivery_telemetry(self) -> dict[str, Any]:
         """Expose live alert queue depth and delivery/rate-limit telemetry for health checks."""
@@ -851,6 +862,20 @@ class TelegramAdminBot:
             int(self._settings.admin_id), html_body, is_user_dm=False
         )
 
+    async def send_nfxcf_scheduled_update(self, html_body: str) -> bool:
+        """Deliver isolated nFXCF daily/milestone/final update strictly to authorized admin/owner chat."""
+        target_chat = int(
+            getattr(self._settings, "nfxcf_chat_id", None) or self._settings.admin_id
+        )
+        return await self._dispatch_broadcast(
+            [(target_chat, False)],
+            html_body,
+            priority=PRIORITY_NORMAL,
+            task_name="nfxcf_scheduled_update",
+            log_event="nFXCF scheduled update delivered",
+            log_ctx={"chat_id": target_chat},
+        )
+
     async def _dispatch_broadcast(
         self,
         recipients: list[tuple[int, bool]],
@@ -1037,6 +1062,12 @@ class TelegramAdminBot:
         app.add_handler(CommandHandler("admin", self._cmd_admin))
         app.add_handler(CommandHandler("live", self._cmd_live))
         app.add_handler(CommandHandler("health", self._cmd_health))
+        # Isolated nFXCF Participant Counter commands (read-only DB queries, Bengali replies)
+        app.add_handler(CommandHandler("count", self._cmd_nfxcf_count))
+        app.add_handler(CommandHandler("nfxcf", self._cmd_nfxcf_count))
+        app.add_handler(CommandHandler("today", self._cmd_nfxcf_today))
+        app.add_handler(CommandHandler("reward", self._cmd_nfxcf_reward))
+        app.add_handler(CommandHandler("help", self._cmd_nfxcf_help))
         app.add_handler(CallbackQueryHandler(self._on_callback))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_text))
         app.add_error_handler(self._on_error)
@@ -1122,16 +1153,45 @@ class TelegramAdminBot:
                 InlineKeyboardButton("🩺 System Health", callback_data="menu:health"),
             ],
         ]
+        if self._nfxcf_monitor is not None:
+            rows.append([InlineKeyboardButton("📊 nFXCF কাউন্টার (Plume FALX)", callback_data="nfxcf:count")])
         if is_owner:
             rows.append([InlineKeyboardButton("👑 Manage Admins", callback_data="adm:list")])
         return InlineKeyboardMarkup(rows)
 
     def _public_user_keyboard(self, *, is_active: bool) -> Any:
         toggle_label = "🔕 Pause Liquidity Alerts" if is_active else "🔔 Resume Liquidity Alerts"
+        rows = [
+            [InlineKeyboardButton(toggle_label, callback_data="usr:toggle")],
+            [InlineKeyboardButton("🔄 Refresh Status", callback_data="usr:status")],
+        ]
+        if self._nfxcf_monitor is not None:
+            rows.append([InlineKeyboardButton("📊 nFXCF কাউন্টার", callback_data="nfxcf:count")])
+        return InlineKeyboardMarkup(rows)
+
+    def _nfxcf_nav_keyboard(self, active: str = "count") -> Any:
+        if InlineKeyboardButton is None or InlineKeyboardMarkup is None:
+            return None
         return InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton(toggle_label, callback_data="usr:toggle")],
-                [InlineKeyboardButton("🔄 Refresh Status", callback_data="usr:status")],
+                [
+                    InlineKeyboardButton(
+                        f"{'• ' if active == 'count' else ''}📊 কাউন্ট",
+                        callback_data="nfxcf:count",
+                    ),
+                    InlineKeyboardButton(
+                        f"{'• ' if active == 'today' else ''}📅 আজ",
+                        callback_data="nfxcf:today",
+                    ),
+                    InlineKeyboardButton(
+                        f"{'• ' if active == 'reward' else ''}💰 রিওয়ার্ড",
+                        callback_data="nfxcf:reward",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton("🔄 রিফ্রেশ", callback_data=f"nfxcf:{active}"),
+                    InlineKeyboardButton("❓ সাহায্য", callback_data="nfxcf:help"),
+                ],
             ]
         )
 
@@ -1351,6 +1411,63 @@ class TelegramAdminBot:
             text=text,
             parse_mode=ParseMode.HTML,
             reply_markup=kb,
+        )
+
+    # -------------------------------------------------------------------------
+    # Isolated nFXCF Participant Counter Command Handlers (Bengali, Read-Only DB)
+    # -------------------------------------------------------------------------
+    async def _render_nfxcf_view(self, view: str) -> tuple[str, Any]:
+        if view == "help":
+            return format_nfxcf_help_bn(), self._nfxcf_nav_keyboard("help")
+        if self._nfxcf_monitor is None:
+            return (
+                "⚠️ <b>nFXCF কাউন্টার এই মুহূর্তে নিষ্ক্রিয় আছে।</b>\n"
+                "চালু করতে <code>NFXCF_ENABLED=true</code> সেট করুন।",
+                None,
+            )
+        if view == "today":
+            daily = await self._nfxcf_monitor.get_daily_metrics()
+            return format_nfxcf_today_bn(daily), self._nfxcf_nav_keyboard("today")
+        if view == "reward":
+            metrics = await self._nfxcf_monitor.get_metrics()
+            return format_nfxcf_reward_bn(metrics), self._nfxcf_nav_keyboard("reward")
+        metrics = await self._nfxcf_monitor.get_metrics()
+        return format_nfxcf_count_bn(metrics), self._nfxcf_nav_keyboard("count")
+
+    async def _cmd_nfxcf_count(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        text, kb = await self._render_nfxcf_view("count")
+        await update.effective_message.reply_text(
+            text=text,
+            parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+
+    async def _cmd_nfxcf_today(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        text, kb = await self._render_nfxcf_view("today")
+        await update.effective_message.reply_text(
+            text=text,
+            parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+
+    async def _cmd_nfxcf_reward(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        text, kb = await self._render_nfxcf_view("reward")
+        await update.effective_message.reply_text(
+            text=text,
+            parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+
+    async def _cmd_nfxcf_help(self, update: Any, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        text, kb = await self._render_nfxcf_view("help")
+        await update.effective_message.reply_text(
+            text=text,
+            parse_mode=ParseMode.HTML if ParseMode is not None else "HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
         )
 
     # -------------------------------------------------------------------------
@@ -1838,6 +1955,14 @@ class TelegramAdminBot:
                 getattr(user, "first_name", None), is_active=new_active
             )
             await self._safe_edit(query, text, self._public_user_keyboard(is_active=new_active))
+            return
+
+        # 1b. Isolated nFXCF Participant Counter navigation callbacks (read-only DB views)
+        if parts[0] == "nfxcf" and len(parts) == 2:
+            await query.answer()
+            view = parts[1] if parts[1] in ("count", "today", "reward", "help") else "count"
+            text, kb = await self._render_nfxcf_view(view)
+            await self._safe_edit(query, text, kb)
             return
 
         # 2. Owner-only admin management callbacks (strictly Owner only!)

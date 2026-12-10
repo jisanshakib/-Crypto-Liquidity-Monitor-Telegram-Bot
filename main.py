@@ -14,6 +14,7 @@ from bot.health_monitor import PeriodicHealthMonitor
 from bot.health_server import HealthServer
 from bot.logging_config import setup_logging
 from bot.models import LiquidityAlert, WalletAlert
+from bot.nfxcf_monitor import NfxcfParticipantMonitor, PostgresNfxcfStore
 from bot.price_engine import PriceEngine
 from bot.telegram_admin import TelegramAdminBot
 from bot.watchdog import WatchdogSupervisor
@@ -153,6 +154,23 @@ async def run_application(settings: Optional[Settings] = None) -> None:
     )
     telegram_bot.set_health_monitor(health_monitor)
 
+    # Isolated nFXCF (Plume FALX) Participant Counter subsystem (standalone tables, RPC pool, worker)
+    nfxcf_monitor: Optional[NfxcfParticipantMonitor] = None
+    if cfg.nfxcf_enabled:
+        eth_cfg = cfg.chains.get("ethereum")
+        extra_eth_rpcs = list(cfg.nfxcf_eth_rpc_urls) + (list(eth_cfg.rpc_urls) if eth_cfg else [])
+        nfxcf_monitor = NfxcfParticipantMonitor(
+            store=PostgresNfxcfStore(db),
+            rpc_urls=extra_eth_rpcs,
+            scheduled_send_callback=telegram_bot.send_nfxcf_scheduled_update,
+            poll_interval_seconds=cfg.nfxcf_poll_interval_seconds,
+            chunk_size=cfg.nfxcf_chunk_size,
+            rpc_timeout_seconds=cfg.rpc_timeout_seconds,
+            rpc_cooldown_seconds=cfg.rpc_cooldown_seconds,
+        )
+        await nfxcf_monitor.start()
+        telegram_bot.set_nfxcf_monitor(nfxcf_monitor)
+
     health_server = HealthServer(
         host=cfg.host,
         port=cfg.port,
@@ -207,6 +225,12 @@ async def run_application(settings: Optional[Settings] = None) -> None:
             90.0, cfg.health_check_interval_seconds * 2.5
         ),
     )
+    if nfxcf_monitor is not None:
+        watchdog.register_worker(
+            "nfxcf_counter",
+            nfxcf_monitor.run,
+            heartbeat_timeout_seconds=180.0,
+        )
 
     for chain_key in cfg.chains:
         # Capture loop variable cleanly via default argument
@@ -248,6 +272,8 @@ async def run_application(settings: Optional[Settings] = None) -> None:
     finally:
         logger.info("Shutting down gracefully...")
         await watchdog.stop_all()
+        if nfxcf_monitor is not None:
+            await nfxcf_monitor.close()
         await monitor.close()
         await price_engine.close()
         await db.close()
